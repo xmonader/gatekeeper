@@ -14,7 +14,7 @@ Role-based access control for Go. It covers classic hierarchical RBAC (roles, pe
 go get github.com/xmonader/gatekeeper
 ```
 
-Requires Go 1.25+. The SQLite backend is pure Go (no cgo).
+Requires Go 1.25+. The SQLite and PostgreSQL backends are pure Go (no cgo).
 
 ## Quick start
 
@@ -184,6 +184,7 @@ ok, _ := m.Filter(ctx, gatekeeper.Request{Subject: "alice", Item: "posts:update"
 |---|---|
 | `memstore` | In-memory reference store. Tests, single-process services. |
 | `sqlitestore` | SQLite via `modernc.org/sqlite`. `Open(path)` or `Open(sqlitestore.Memory)`. Foreign keys, WAL, busy timeout, immediate write transactions, embedded migrations. |
+| `pgstore` | PostgreSQL via `pgx/v5` (`database/sql`). `Open(ctx, dsn)`, or `New(ctx, db)` for a `*sql.DB` you configured (a `pgxpool` works through `stdlib.OpenDBFromPool`). For several processes or hosts sharing one database. Versioned migrations under an advisory lock, nanosecond `TEXT` times, `COLLATE "C"` names (Go string order), audit `Seq` issued from a counter row so it follows commit order. Tests start a throwaway local cluster; set `GATEKEEPER_PG_DSN` to use your own server (role needs `CREATEDB`). |
 
 A new backend implements `gatekeeper.Store` and must pass the conformance suite:
 
@@ -199,7 +200,7 @@ The suite covers both the storage contract and every Manager scenario: hierarchy
 
 ```
 make build   # go build + go vet
-make test    # go test -race
+make test    # go test -race (pgstore starts a throwaway PostgreSQL if one is installed, else skips)
 make lint    # go vet + staticcheck
 ```
 
