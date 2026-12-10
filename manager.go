@@ -51,6 +51,31 @@ func (m *Manager) Store() Store { return m.store }
 // values round-trip through stores unchanged.
 func (m *Manager) clock() time.Time { return m.now().UTC().Round(0) }
 
+// auditCtx stamps the Manager clock on ctx so the store records the audit
+// entry with the same time source as the rest of the change.
+func (m *Manager) auditCtx(ctx context.Context) context.Context {
+	return withAuditTime(ctx, m.clock())
+}
+
+// ListAudit returns audit entries matching f, ascending by Seq. See
+// AuditFilter for paging.
+func (m *Manager) ListAudit(ctx context.Context, f AuditFilter) ([]AuditEntry, error) {
+	return m.store.ListAudit(ctx, f)
+}
+
+// LatestAuditSeq returns the highest audit Seq issued so far. It changes on
+// every state change, including those that affect Check results, so it can
+// serve as a revision number for cache invalidation.
+func (m *Manager) LatestAuditSeq(ctx context.Context) (uint64, error) {
+	return m.store.LatestAuditSeq(ctx)
+}
+
+// PruneAudit deletes audit entries older than before and returns how many
+// were removed. Sequence numbers keep increasing.
+func (m *Manager) PruneAudit(ctx context.Context, before time.Time) (int, error) {
+	return m.store.PruneAudit(ctx, before)
+}
+
 func newID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -84,7 +109,7 @@ func (m *Manager) CreateItem(ctx context.Context, it Item) (Item, error) {
 	}
 	now := m.clock()
 	it.CreatedAt, it.UpdatedAt = now, now
-	if err := m.store.CreateItem(ctx, it); err != nil {
+	if err := m.store.CreateItem(m.auditCtx(ctx), it); err != nil {
 		return Item{}, err
 	}
 	return it, nil
@@ -113,7 +138,7 @@ func (m *Manager) UpdateItem(ctx context.Context, it Item) (Item, error) {
 		}
 	}
 	it.CreatedAt, it.UpdatedAt = cur.CreatedAt, m.clock()
-	if err := m.store.UpdateItem(ctx, it); err != nil {
+	if err := m.store.UpdateItem(m.auditCtx(ctx), it); err != nil {
 		return Item{}, err
 	}
 	return it, nil
@@ -121,7 +146,7 @@ func (m *Manager) UpdateItem(ctx context.Context, it Item) (Item, error) {
 
 // RemoveItem deletes an item with its edges, assignments and delegations.
 func (m *Manager) RemoveItem(ctx context.Context, name string) error {
-	return m.store.DeleteItem(ctx, name)
+	return m.store.DeleteItem(m.auditCtx(ctx), name)
 }
 
 // AddChild makes parent grant everything child grants. A permission may
@@ -147,12 +172,12 @@ func (m *Manager) AddChild(ctx context.Context, parent, child string) error {
 	if p.Approval != nil {
 		return fmt.Errorf("%w: %q requires approval and must stay a leaf", ErrInvalid, parent)
 	}
-	return m.store.AddChild(ctx, parent, child)
+	return m.store.AddChild(m.auditCtx(ctx), parent, child)
 }
 
 // RemoveChild removes a hierarchy edge.
 func (m *Manager) RemoveChild(ctx context.Context, parent, child string) error {
-	return m.store.RemoveChild(ctx, parent, child)
+	return m.store.RemoveChild(m.auditCtx(ctx), parent, child)
 }
 
 // Assign grants an item to a subject. If a.ID is empty one is generated;
@@ -180,7 +205,7 @@ func (m *Manager) Assign(ctx context.Context, a Assignment) (Assignment, error) 
 		return Assignment{}, err
 	}
 	a.CreatedAt = m.clock()
-	if err := m.store.CreateAssignment(ctx, a); err != nil {
+	if err := m.store.CreateAssignment(m.auditCtx(ctx), a); err != nil {
 		return Assignment{}, err
 	}
 	return a, nil
@@ -188,5 +213,5 @@ func (m *Manager) Assign(ctx context.Context, a Assignment) (Assignment, error) 
 
 // Revoke deletes an assignment.
 func (m *Manager) Revoke(ctx context.Context, assignmentID string) error {
-	return m.store.DeleteAssignment(ctx, assignmentID)
+	return m.store.DeleteAssignment(m.auditCtx(ctx), assignmentID)
 }

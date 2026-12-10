@@ -73,7 +73,7 @@ func (m *Manager) Delegate(ctx context.Context, d Delegation) (Delegation, error
 	}
 
 	d.CreatedAt = m.clock()
-	if err := m.store.CreateDelegation(ctx, d); err != nil {
+	if err := m.store.CreateDelegation(m.auditCtx(ctx), d); err != nil {
 		return Delegation{}, err
 	}
 	return d, nil
@@ -82,5 +82,5 @@ func (m *Manager) Delegate(ctx context.Context, d Delegation) (Delegation, error
 // RevokeDelegation deletes a delegation. Delegations further down the chain
 // stop working immediately because their delegator no longer holds the item.
 func (m *Manager) RevokeDelegation(ctx context.Context, id string) error {
-	return m.store.DeleteDelegation(ctx, id)
+	return m.store.DeleteDelegation(m.auditCtx(ctx), id)
 }

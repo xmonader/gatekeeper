@@ -64,4 +64,20 @@ type Store interface {
 	// `from` to `to`, setting ClosedAt. It fails with ErrConflict if the
 	// current status is not `from`.
 	TransitionApprovalRequest(ctx context.Context, id string, from, to ApprovalStatus, closedAt time.Time) error
+
+	// Every mutation above appends an AuditEntry in the same transaction
+	// (memory stores: under the same lock), taking the actor and time from
+	// AuditInfoFromContext via NewAuditEntry. A failed mutation leaves no
+	// entry. Cascaded rows of DeleteItem are summarised in its entry.
+
+	// ListAudit returns entries ascending by Seq, at most
+	// AuditFilter.ClampedLimit of them. Page with AfterSeq.
+	ListAudit(ctx context.Context, f AuditFilter) ([]AuditEntry, error)
+	// LatestAuditSeq returns the highest Seq ever issued (0 if none). It
+	// changes on every mutation, so it doubles as a revision number, and
+	// it does not go back after PruneAudit.
+	LatestAuditSeq(ctx context.Context) (uint64, error)
+	// PruneAudit deletes entries with At before the given time and reports
+	// how many. Seq numbers are never reused.
+	PruneAudit(ctx context.Context, before time.Time) (int, error)
 }

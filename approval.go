@@ -67,7 +67,7 @@ func (m *Manager) RequestApproval(ctx context.Context, req Request) (ApprovalReq
 		ID: newID(), Requester: req.Subject, Permission: req.Item, Domain: req.Domain,
 		ParamsDigest: digest, Status: ApprovalPending, CreatedAt: now, ExpiresAt: now.Add(policy.TTL),
 	}
-	if err := m.store.CreateApprovalRequest(ctx, r); err != nil {
+	if err := m.store.CreateApprovalRequest(m.auditCtx(ctx), r); err != nil {
 		return ApprovalRequest{}, err
 	}
 	return r, nil
@@ -221,11 +221,11 @@ func (m *Manager) Vote(ctx context.Context, requestID, approver string, approve 
 	if _, err := m.eligibleApprover(ctx, r, p, approver); err != nil {
 		return r, err
 	}
-	if err := m.store.AddVote(ctx, Vote{RequestID: r.ID, Approver: approver, Approve: approve, Comment: comment, At: now}); err != nil {
+	if err := m.store.AddVote(m.auditCtx(ctx), Vote{RequestID: r.ID, Approver: approver, Approve: approve, Comment: comment, At: now}); err != nil {
 		return r, err
 	}
 	if !approve && p.Veto {
-		err := m.store.TransitionApprovalRequest(ctx, r.ID, ApprovalPending, ApprovalRejected, now)
+		err := m.store.TransitionApprovalRequest(m.auditCtx(ctx), r.ID, ApprovalPending, ApprovalRejected, now)
 		if errors.Is(err, ErrConflict) {
 			return r, fmt.Errorf("request %q closed before the veto applied: %w", r.ID, ErrApprovalClosed)
 		}
@@ -342,7 +342,7 @@ func (m *Manager) ConsumeApproval(ctx context.Context, requestID string, req Req
 		return Decision{}, err
 	}
 	if p.Veto && rejections > 0 {
-		if err := m.store.TransitionApprovalRequest(ctx, r.ID, ApprovalPending, ApprovalRejected, now); err != nil && !errors.Is(err, ErrConflict) {
+		if err := m.store.TransitionApprovalRequest(m.auditCtx(ctx), r.ID, ApprovalPending, ApprovalRejected, now); err != nil && !errors.Is(err, ErrConflict) {
 			return Decision{}, err
 		}
 		return Decision{}, fmt.Errorf("request %q: %w", r.ID, ErrApprovalRejected)
@@ -354,7 +354,7 @@ func (m *Manager) ConsumeApproval(ctx context.Context, requestID string, req Req
 }
 
 func (m *Manager) consume(ctx context.Context, id string, dec Decision, now time.Time) (Decision, error) {
-	err := m.store.TransitionApprovalRequest(ctx, id, ApprovalPending, ApprovalConsumed, now)
+	err := m.store.TransitionApprovalRequest(m.auditCtx(ctx), id, ApprovalPending, ApprovalConsumed, now)
 	if errors.Is(err, ErrConflict) {
 		return Decision{}, fmt.Errorf("request %q: %w", id, ErrApprovalClosed)
 	}
