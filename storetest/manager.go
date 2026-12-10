@@ -875,6 +875,23 @@ func RunManager(t *testing.T, newStore Factory) {
 		e.assign(gk.Assignment{Subject: "tess", Item: "treasury", Domain: "acme"})
 		e.expect(gk.NeedsApproval, "tess", "wire:send", "acme")
 	})
+
+	t.Run("ApprovalsDieWithPermission", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		p := gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour}
+		e.wire(p)
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		must(t, err)
+		must(t, e.m.RemoveItem(e.ctx, "wire:send"))
+		_, err = e.m.CreateItem(e.ctx, gk.Item{Name: "wire:send", Type: gk.PermissionType, Approval: &p})
+		must(t, err)
+		e.assign(gk.Assignment{Subject: "alice", Item: "wire:send", Domain: "acme"})
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrNotFound)
+	})
 }
 
 // wire sets up a protected wire:send permission in domain acme: alice may

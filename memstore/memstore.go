@@ -142,6 +142,12 @@ func (s *Store) DeleteItem(_ context.Context, name string) error {
 			s.deleteDelegationLocked(id)
 		}
 	}
+	for id, r := range s.requests {
+		if r.Permission == name {
+			delete(s.requests, id)
+			delete(s.votes, id)
+		}
+	}
 	return nil
 }
 
@@ -376,6 +382,9 @@ func (s *Store) ListDelegations(_ context.Context) ([]gk.Delegation, error) {
 func (s *Store) CreateApprovalRequest(_ context.Context, r gk.ApprovalRequest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, ok := s.items[r.Permission]; !ok {
+		return fmt.Errorf("item %q: %w", r.Permission, gk.ErrNotFound)
+	}
 	if _, ok := s.requests[r.ID]; ok {
 		return fmt.Errorf("approval request %q: %w", r.ID, gk.ErrExists)
 	}

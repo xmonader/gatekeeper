@@ -22,8 +22,8 @@ type Store interface {
 	// UpdateItem replaces the stored item; ErrNotFound if missing.
 	UpdateItem(ctx context.Context, it Item) error
 	GetItem(ctx context.Context, name string) (Item, error)
-	// DeleteItem removes the item with its hierarchy edges, assignments and
-	// delegations.
+	// DeleteItem removes the item with its hierarchy edges, assignments,
+	// delegations, and approval requests (with votes) for it.
 	DeleteItem(ctx context.Context, name string) error
 	ListItems(ctx context.Context) ([]Item, error)
 
@@ -52,6 +52,8 @@ type Store interface {
 	DelegationsFrom(ctx context.Context, delegator string) ([]Delegation, error)
 	ListDelegations(ctx context.Context) ([]Delegation, error)
 
+	// CreateApprovalRequest fails with ErrNotFound if the permission is
+	// missing and ErrExists if the ID is taken.
 	CreateApprovalRequest(ctx context.Context, r ApprovalRequest) error
 	GetApprovalRequest(ctx context.Context, id string) (ApprovalRequest, error)
 	// AddVote fails with ErrNotFound if the request is missing and

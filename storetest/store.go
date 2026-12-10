@@ -246,6 +246,9 @@ func RunStore(t *testing.T, newStore Factory) {
 
 	t.Run("ApprovalRequests", func(t *testing.T) {
 		s := newStore(t)
+		wantErr(t, s.CreateApprovalRequest(ctx, gk.ApprovalRequest{ID: "r0", Requester: "a", Permission: "wire:send",
+			Status: gk.ApprovalPending, CreatedAt: ts(0), ExpiresAt: ts(1)}), gk.ErrNotFound)
+		mkItem(t, s, "wire:send", gk.PermissionType)
 		r := gk.ApprovalRequest{ID: "r1", Requester: "alice", Permission: "wire:send", Domain: "acme",
 			ParamsDigest: "abc", Status: gk.ApprovalPending, CreatedAt: ts(0), ExpiresAt: ts(60)}
 		must(t, s.CreateApprovalRequest(ctx, r))
@@ -276,10 +279,20 @@ func RunStore(t *testing.T, newStore Factory) {
 		if got.Status != gk.ApprovalConsumed || !got.ClosedAt.Equal(ts(5)) {
 			t.Fatalf("after transition: %+v", got)
 		}
+
+		must(t, s.DeleteItem(ctx, "wire:send"))
+		_, err = s.GetApprovalRequest(ctx, "r1")
+		wantErr(t, err, gk.ErrNotFound)
+		votes, err = s.Votes(ctx, "r1")
+		must(t, err)
+		if len(votes) != 0 {
+			t.Fatalf("DeleteItem left votes %+v", votes)
+		}
 	})
 
 	t.Run("ConcurrentTransitionSingleWinner", func(t *testing.T) {
 		s := newStore(t)
+		mkItem(t, s, "p", gk.PermissionType)
 		must(t, s.CreateApprovalRequest(ctx, gk.ApprovalRequest{ID: "r", Requester: "a", Permission: "p",
 			Status: gk.ApprovalPending, CreatedAt: ts(0), ExpiresAt: ts(10)}))
 		const n = 8

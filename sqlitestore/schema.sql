@@ -47,7 +47,7 @@ CREATE INDEX delegations_item ON delegations(item);
 CREATE TABLE approval_requests (
 	id            TEXT PRIMARY KEY,
 	requester     TEXT NOT NULL,
-	permission    TEXT NOT NULL,
+	permission    TEXT NOT NULL REFERENCES items(name) ON DELETE CASCADE,
 	domain        TEXT NOT NULL,
 	params_digest TEXT NOT NULL,
 	status        INTEGER NOT NULL,
@@ -55,6 +55,7 @@ CREATE TABLE approval_requests (
 	expires_at    TEXT,
 	closed_at     TEXT
 );
+CREATE INDEX approval_requests_permission ON approval_requests(permission);
 
 CREATE TABLE approval_votes (
 	request_id TEXT NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
