@@ -1,7 +1,8 @@
 ## Current State
 - Done: core model (items DAG, domains, timed assignments, rules), live delegation, multi-party approval, memstore, sqlitestore, conformance suite (storetest), examples, README.
 - Done: fixed all reproduced review findings (sqlite time overflow, digest collisions, approver chains through requester, protected-permission leaves, delegation memoization, veto race, stale approvals).
-- Next: WSO2 outbound provisioning (SCIM2) design.
+- Done (2026-12-10): audit log, explicit deny, reverse lookups (Subjects/Permissions/Filter), cachestore with cross-process invalidation, pgstore (Postgres). Built by parallel agents, merged, independently reviewed (no critical/high; two fail-closed deny findings fixed in 29fee71).
+- Next: WSO2 outbound provisioning (SCIM2) design. Optional: trim sqlite lookup differential test (~40s under -race).
 - Blocked: nothing.
 
 ## Key Decisions
@@ -12,9 +13,16 @@
 - Global domain "" grants apply in every domain. (2026-12-10)
 - SQLite times stored as fixed-width RFC3339 nanosecond TEXT (years 1-9999); int64 nanos overflowed after 2262. (2026-12-10)
 - SQLite schema v1 is frozen as of 76e02a2; any further change needs a new migration entry. (2026-12-10)
+- SQLite migrations: v1 schema, v2 audit, v3 deny, v4 lookup indexes. pgstore has its own single v1 schema. (2026-12-10)
+- Audit Seq doubles as the cache revision; it must follow commit order (pgstore uses a single-row counter, not a SEQUENCE). (2026-12-10)
+- Deny beats allow, covers all descendants ignoring item rules, applies to every holder in a delegation chain; deny rule errors fail closed; structural evaluation (Delegate, conditional lookups) skips rule-carrying denies. (2026-12-10)
+- Lookups confirm every candidate through decide, so they can never disagree with Check. (2026-12-10)
 - Known, accepted: AddChild type/leaf checks are outside the store tx (admin-time race); a rule error in any delegation branch fails the whole check closed. (2026-12-10)
 
 ## Architecture Notes
 - Root package: Manager (validation + evaluation), Store interface. Stores enforce integrity only (existence, uniqueness, acyclicity, cascades).
 - Check path: BFS ancestors of target per holder (item rules prune), then assignments, then delegations (recursive, visiting-set cycle guard, depth limit).
 - storetest.Run runs store contract + all Manager scenarios against any backend.
+- cachestore: Manager calls Syncer.Sync once per decision/lookup entry point; MaxStaleness bounds cross-process revocation delay (0 = next decision).
+- pgstore tests start a throwaway socket-only Postgres 18 cluster unless GATEKEEPER_PG_DSN is set.
+- Known limits: pgstore rejects NUL/invalid UTF-8 strings with a raw driver error; audit is not hash-chained; no per-object relationship tuples (ReBAC).
