@@ -559,4 +559,263 @@ func RunManager(t *testing.T, newStore Factory) {
 			t.Fatal("rule must deny a post bob did not write")
 		}
 	})
+
+	t.Run("ApprovalFlow", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 2, ApproverPermission: "wire:approve", TTL: time.Hour})
+		params := map[string]any{"amount": 50000, "to": "acct-9"}
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme", Params: params}
+
+		d := e.decide("alice", "wire:send", "acme", params)
+		if d.Effect != gk.NeedsApproval || d.Grant == nil || d.Allowed() {
+			t.Fatalf("protected check = %+v", d)
+		}
+		_, err := e.m.RequestApproval(e.ctx, gk.Request{Subject: "mallory", Item: "wire:send", Domain: "acme"})
+		wantErr(t, err, gk.ErrDenied)
+		_, err = e.m.RequestApproval(e.ctx, gk.Request{Subject: "boss1", Item: "wire:approve", Domain: "acme"})
+		wantErr(t, err, gk.ErrApprovalNotRequired)
+
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		if r.Status != gk.ApprovalPending || !r.ExpiresAt.Equal(base.Add(time.Hour)) || r.Requester != "alice" {
+			t.Fatalf("request = %+v", r)
+		}
+
+		_, err = e.m.Vote(e.ctx, r.ID, "alice", true, "")
+		wantErr(t, err, gk.ErrSelfApproval)
+		_, err = e.m.Vote(e.ctx, r.ID, "mallory", true, "")
+		wantErr(t, err, gk.ErrNotApprover)
+		_, err = e.m.Vote(e.ctx, "nope", "boss1", true, "")
+		wantErr(t, err, gk.ErrNotFound)
+
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "lgtm")
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		wantErr(t, err, gk.ErrExists)
+
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrInsufficientApprovals)
+
+		_, err = e.m.Vote(e.ctx, r.ID, "boss2", true, "")
+		must(t, err)
+		st, err := e.m.GetApproval(e.ctx, r.ID)
+		must(t, err)
+		if st.Approvals != 2 || st.Required != 2 || len(st.Votes) != 2 || st.Expired {
+			t.Fatalf("state = %+v", st)
+		}
+
+		other := req
+		other.Params = map[string]any{"amount": 99999999, "to": "acct-evil"}
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, other)
+		wantErr(t, err, gk.ErrApprovalMismatch)
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, gk.Request{Subject: "alice", Item: "wire:send", Domain: "globex", Params: params})
+		wantErr(t, err, gk.ErrApprovalMismatch)
+
+		d, err = e.m.ConsumeApproval(e.ctx, r.ID, gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme",
+			Params: map[string]any{"to": "acct-9", "amount": 50000}})
+		must(t, err)
+		if !d.Allowed() || d.Grant == nil {
+			t.Fatalf("consume = %+v", d)
+		}
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrApprovalClosed)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss3", true, "")
+		wantErr(t, err, gk.ErrApprovalClosed)
+	})
+
+	t.Run("ApprovalExpiry", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour})
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		must(t, err)
+		e.clock.Advance(time.Hour)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss2", true, "")
+		wantErr(t, err, gk.ErrApprovalExpired)
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrApprovalExpired)
+		st, err := e.m.GetApproval(e.ctx, r.ID)
+		must(t, err)
+		if !st.Expired {
+			t.Fatal("state must report expiry")
+		}
+	})
+
+	t.Run("ApproversRecheckedAtConsume", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		asgs := e.wire(gk.ApprovalPolicy{Required: 2, ApproverPermission: "wire:approve", TTL: time.Hour})
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		for _, a := range []string{"boss1", "boss2"} {
+			_, err = e.m.Vote(e.ctx, r.ID, a, true, "")
+			must(t, err)
+		}
+		must(t, e.m.Revoke(e.ctx, asgs["boss2"].ID))
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrInsufficientApprovals)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss3", true, "")
+		must(t, err)
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		must(t, err)
+	})
+
+	t.Run("RequesterRecheckedAtConsume", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		asgs := e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour})
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		must(t, err)
+		must(t, e.m.Revoke(e.ctx, asgs["alice"].ID))
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrDenied)
+	})
+
+	t.Run("DelegatedApproversCountOncePerRoot", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 2, ApproverPermission: "wire:approve", TTL: time.Hour, AllowDelegatedApprovers: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "boss1", Delegate: "deputy", Item: "wire:approve", Domain: "acme"})
+		must(t, err)
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		for _, a := range []string{"boss1", "deputy"} {
+			_, err = e.m.Vote(e.ctx, r.ID, a, true, "")
+			must(t, err)
+		}
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrInsufficientApprovals)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss2", true, "")
+		must(t, err)
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		must(t, err)
+	})
+
+	t.Run("DelegatedApproversDisallowed", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "boss1", Delegate: "deputy", Item: "wire:approve", Domain: "acme"})
+		must(t, err)
+		r, err := e.m.RequestApproval(e.ctx, gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"})
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "deputy", true, "")
+		wantErr(t, err, gk.ErrNotApprover)
+	})
+
+	t.Run("RequesterCannotApproveThroughDelegate", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour, AllowDelegatedApprovers: true})
+		e.assign(gk.Assignment{Subject: "alice", Item: "wire:approve", Domain: "acme", Delegable: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "buddy", Item: "wire:approve", Domain: "acme"})
+		must(t, err)
+		r, err := e.m.RequestApproval(e.ctx, gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"})
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "buddy", true, "")
+		wantErr(t, err, gk.ErrSelfApproval)
+	})
+
+	t.Run("Veto", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour, Veto: true})
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		must(t, err)
+		r, err = e.m.Vote(e.ctx, r.ID, "boss2", false, "suspicious")
+		must(t, err)
+		if r.Status != gk.ApprovalRejected {
+			t.Fatalf("status = %s, want rejected", r.Status)
+		}
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrApprovalClosed)
+	})
+
+	t.Run("RejectionWithoutVetoDoesNotBlock", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour})
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss2", false, "")
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		must(t, err)
+		st, _ := e.m.GetApproval(e.ctx, r.ID)
+		if st.Approvals != 1 || st.Rejections != 1 {
+			t.Fatalf("state = %+v", st)
+		}
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		must(t, err)
+	})
+
+	t.Run("PolicyRemovedConsumesPlainly", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 3, ApproverPermission: "wire:approve", TTL: time.Hour})
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.UpdateItem(e.ctx, gk.Item{Name: "wire:send", Type: gk.PermissionType})
+		must(t, err)
+		d, err := e.m.ConsumeApproval(e.ctx, r.ID, req)
+		must(t, err)
+		if !d.Allowed() {
+			t.Fatal("unprotected permission must allow")
+		}
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrApprovalClosed)
+	})
+
+	t.Run("ConcurrentConsumeSingleUse", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour})
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		must(t, err)
+		const n = 8
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		allowed := 0
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				d, err := e.m.ConsumeApproval(e.ctx, r.ID, req)
+				if err != nil && !errors.Is(err, gk.ErrApprovalClosed) {
+					t.Errorf("unexpected error: %v", err)
+				}
+				if d.Allowed() {
+					mu.Lock()
+					allowed++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if allowed != 1 {
+			t.Fatalf("%d consumers allowed, want exactly 1", allowed)
+		}
+	})
+}
+
+// wire sets up a protected wire:send permission in domain acme: alice may
+// send, boss1..boss3 may approve. It returns assignments by subject.
+func (e *env) wire(p gk.ApprovalPolicy) map[string]gk.Assignment {
+	e.t.Helper()
+	e.perm("wire:approve")
+	_, err := e.m.CreateItem(e.ctx, gk.Item{Name: "wire:send", Type: gk.PermissionType, Approval: &p})
+	must(e.t, err)
+	out := map[string]gk.Assignment{
+		"alice": e.assign(gk.Assignment{Subject: "alice", Item: "wire:send", Domain: "acme"}),
+	}
+	for _, b := range []string{"boss1", "boss2", "boss3"} {
+		out[b] = e.assign(gk.Assignment{Subject: b, Item: "wire:approve", Domain: "acme", Delegable: true})
+	}
+	return out
 }

@@ -89,12 +89,16 @@ func (m *Manager) Check(ctx context.Context, req Request) (Decision, error) {
 		return Decision{}, err
 	}
 	e := m.newEvaluator(ctx, req)
-	if _, err := e.item(req.Item); err != nil {
+	it, err := e.item(req.Item)
+	if err != nil {
 		return Decision{}, err
 	}
 	g, err := e.holds(req.Subject, req.Item, 0, false)
 	if err != nil || g == nil {
 		return Decision{}, err
+	}
+	if it.Approval != nil {
+		return Decision{Effect: NeedsApproval, Grant: g}, nil
 	}
 	return Decision{Effect: Allow, Grant: g}, nil
 }
