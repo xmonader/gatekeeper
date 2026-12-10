@@ -1,0 +1,486 @@
+// Package sqlitestore is a gatekeeper.Store backed by SQLite, using the
+// pure-Go modernc.org/sqlite driver (no cgo).
+package sqlitestore
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"time"
+
+	gk "github.com/xmonader/gatekeeper"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+)
+
+//go:embed schema.sql
+var schemaV1 string
+
+// migrations[i] upgrades the schema from user_version i to i+1.
+var migrations = []string{schemaV1}
+
+// Store is safe for concurrent use.
+type Store struct {
+	db *sql.DB
+}
+
+var _ gk.Store = (*Store)(nil)
+
+// Memory is the path that opens a private in-memory database.
+const Memory = ":memory:"
+
+// Open opens (creating if needed) the database at path and migrates it.
+// Pass Memory for a private in-memory database that lives until Close.
+// Foreign keys, a 5s busy timeout and immediate write transactions are
+// always enabled; file databases also use WAL journaling.
+func Open(path string) (*Store, error) {
+	q := url.Values{}
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Set("_txlock", "immediate")
+	var dsn string
+	if path == Memory {
+		dsn = "file::memory:?" + q.Encode()
+	} else {
+		q.Add("_pragma", "journal_mode(WAL)")
+		dsn = "file:" + (&url.URL{Path: path}).EscapedPath() + "?" + q.Encode()
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("sqlitestore: open %q: %w", path, err)
+	}
+	if path == Memory {
+		// Every connection to :memory: is a separate database; pin to one.
+		db.SetMaxOpenConns(1)
+	}
+	s := &Store{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close releases the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) migrate(ctx context.Context) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var v int
+		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+			return fmt.Errorf("sqlitestore: read schema version: %w", err)
+		}
+		if v > len(migrations) {
+			return fmt.Errorf("sqlitestore: database schema version %d is newer than supported %d", v, len(migrations))
+		}
+		for ; v < len(migrations); v++ {
+			if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
+				return fmt.Errorf("sqlitestore: migrate to v%d: %w", v+1, err)
+			}
+		}
+		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", v))
+		return err
+	})
+}
+
+func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: begin: %w", mapErr(err))
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlitestore: commit: %w", mapErr(err))
+	}
+	return nil
+}
+
+// mapErr translates constraint violations into gatekeeper sentinels while
+// keeping the driver error in the chain.
+func mapErr(err error) error {
+	var se *sqlite.Error
+	if !errors.As(err, &se) {
+		return err
+	}
+	switch se.Code() {
+	case sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY, sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+		return fmt.Errorf("%w: %w", gk.ErrExists, err)
+	case sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+		return fmt.Errorf("%w: %w", gk.ErrNotFound, err)
+	case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_LOCKED:
+		return fmt.Errorf("%w: %w", gk.ErrConflict, err)
+	}
+	return err
+}
+
+func encTime(t time.Time) sql.NullInt64 {
+	if t.IsZero() {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: t.UnixNano(), Valid: true}
+}
+
+func decTime(n sql.NullInt64) time.Time {
+	if !n.Valid {
+		return time.Time{}
+	}
+	return time.Unix(0, n.Int64).UTC()
+}
+
+// policyJSON is the stored form of ApprovalPolicy, decoupled from Go names.
+type policyJSON struct {
+	Required                int    `json:"required"`
+	ApproverPermission      string `json:"approver_permission"`
+	TTLNanos                int64  `json:"ttl_ns"`
+	AllowDelegatedApprovers bool   `json:"allow_delegated_approvers"`
+	Veto                    bool   `json:"veto"`
+}
+
+func encPolicy(p *gk.ApprovalPolicy) (sql.NullString, error) {
+	if p == nil {
+		return sql.NullString{}, nil
+	}
+	b, err := json.Marshal(policyJSON{p.Required, p.ApproverPermission, int64(p.TTL), p.AllowDelegatedApprovers, p.Veto})
+	if err != nil {
+		return sql.NullString{}, err
+	}
+	return sql.NullString{String: string(b), Valid: true}, nil
+}
+
+func decPolicy(s sql.NullString) (*gk.ApprovalPolicy, error) {
+	if !s.Valid {
+		return nil, nil
+	}
+	var j policyJSON
+	if err := json.Unmarshal([]byte(s.String), &j); err != nil {
+		return nil, fmt.Errorf("sqlitestore: corrupt approval policy: %w", err)
+	}
+	return &gk.ApprovalPolicy{Required: j.Required, ApproverPermission: j.ApproverPermission,
+		TTL: time.Duration(j.TTLNanos), AllowDelegatedApprovers: j.AllowDelegatedApprovers, Veto: j.Veto}, nil
+}
+
+type scanner interface{ Scan(dest ...any) error }
+
+// collect runs a query and scans every row with scan.
+func collect[T any](ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []T{}
+	for rows.Next() {
+		v, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func requireAffected(res sql.Result, err error, what string) error {
+	if err != nil {
+		return mapErr(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%s: %w", what, gk.ErrNotFound)
+	}
+	return nil
+}
+
+// Items
+
+const itemCols = "name, type, description, rule, approval, created_at, updated_at"
+
+func scanItem(r scanner) (gk.Item, error) {
+	var it gk.Item
+	var pol sql.NullString
+	var c, u sql.NullInt64
+	if err := r.Scan(&it.Name, &it.Type, &it.Description, &it.Rule, &pol, &c, &u); err != nil {
+		return gk.Item{}, err
+	}
+	p, err := decPolicy(pol)
+	if err != nil {
+		return gk.Item{}, err
+	}
+	it.Approval, it.CreatedAt, it.UpdatedAt = p, decTime(c), decTime(u)
+	return it, nil
+}
+
+func (s *Store) CreateItem(ctx context.Context, it gk.Item) error {
+	pol, err := encPolicy(it.Approval)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, "INSERT INTO items ("+itemCols+") VALUES (?, ?, ?, ?, ?, ?, ?)",
+		it.Name, it.Type, it.Description, it.Rule, pol, encTime(it.CreatedAt), encTime(it.UpdatedAt))
+	if err != nil {
+		return fmt.Errorf("item %q: %w", it.Name, mapErr(err))
+	}
+	return nil
+}
+
+func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
+	pol, err := encPolicy(it.Approval)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE items SET type = ?, description = ?, rule = ?, approval = ?, created_at = ?, updated_at = ? WHERE name = ?",
+		it.Type, it.Description, it.Rule, pol, encTime(it.CreatedAt), encTime(it.UpdatedAt), it.Name)
+	return requireAffected(res, err, fmt.Sprintf("item %q", it.Name))
+}
+
+func (s *Store) GetItem(ctx context.Context, name string) (gk.Item, error) {
+	it, err := scanItem(s.db.QueryRowContext(ctx, "SELECT "+itemCols+" FROM items WHERE name = ?", name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return gk.Item{}, fmt.Errorf("item %q: %w", name, gk.ErrNotFound)
+	}
+	return it, mapErr(err)
+}
+
+func (s *Store) DeleteItem(ctx context.Context, name string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM items WHERE name = ?", name)
+	return requireAffected(res, err, fmt.Sprintf("item %q", name))
+}
+
+func (s *Store) ListItems(ctx context.Context) ([]gk.Item, error) {
+	return collect(ctx, s.db, scanItem, "SELECT "+itemCols+" FROM items ORDER BY name")
+}
+
+// Hierarchy
+
+func scanString(r scanner) (string, error) {
+	var v string
+	err := r.Scan(&v)
+	return v, err
+}
+
+func (s *Store) AddChild(ctx context.Context, parent, child string) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		for _, n := range []string{parent, child} {
+			var one int
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM items WHERE name = ?", n).Scan(&one)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("item %q: %w", n, gk.ErrNotFound)
+			}
+			if err != nil {
+				return mapErr(err)
+			}
+		}
+		// parent reachable from child (or equal) means the edge closes a loop.
+		var cyc int
+		err := tx.QueryRowContext(ctx, `
+			WITH RECURSIVE down(n) AS (
+				SELECT ?
+				UNION
+				SELECT c.child FROM item_children c JOIN down ON c.parent = down.n
+			)
+			SELECT COUNT(*) FROM down WHERE n = ?`, child, parent).Scan(&cyc)
+		if err != nil {
+			return mapErr(err)
+		}
+		if cyc > 0 {
+			return fmt.Errorf("edge %q -> %q: %w", parent, child, gk.ErrCycle)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO item_children (parent, child) VALUES (?, ?)", parent, child); err != nil {
+			return fmt.Errorf("edge %q -> %q: %w", parent, child, mapErr(err))
+		}
+		return nil
+	})
+}
+
+func (s *Store) RemoveChild(ctx context.Context, parent, child string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM item_children WHERE parent = ? AND child = ?", parent, child)
+	return requireAffected(res, err, fmt.Sprintf("edge %q -> %q", parent, child))
+}
+
+func (s *Store) Children(ctx context.Context, name string) ([]string, error) {
+	return collect(ctx, s.db, scanString, "SELECT child FROM item_children WHERE parent = ? ORDER BY child", name)
+}
+
+func (s *Store) Parents(ctx context.Context, name string) ([]string, error) {
+	return collect(ctx, s.db, scanString, "SELECT parent FROM item_children WHERE child = ? ORDER BY parent", name)
+}
+
+// Assignments
+
+const asgCols = "id, subject, item, domain, not_before, not_after, rule, delegable, created_at"
+
+func scanAssignment(r scanner) (gk.Assignment, error) {
+	var a gk.Assignment
+	var nb, na, c sql.NullInt64
+	if err := r.Scan(&a.ID, &a.Subject, &a.Item, &a.Domain, &nb, &na, &a.Rule, &a.Delegable, &c); err != nil {
+		return gk.Assignment{}, err
+	}
+	a.NotBefore, a.NotAfter, a.CreatedAt = decTime(nb), decTime(na), decTime(c)
+	return a, nil
+}
+
+func (s *Store) CreateAssignment(ctx context.Context, a gk.Assignment) error {
+	_, err := s.db.ExecContext(ctx, "INSERT INTO assignments ("+asgCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		a.ID, a.Subject, a.Item, a.Domain, encTime(a.NotBefore), encTime(a.NotAfter), a.Rule, a.Delegable, encTime(a.CreatedAt))
+	if err != nil {
+		return fmt.Errorf("assignment %q of %q: %w", a.ID, a.Item, mapErr(err))
+	}
+	return nil
+}
+
+func (s *Store) GetAssignment(ctx context.Context, id string) (gk.Assignment, error) {
+	a, err := scanAssignment(s.db.QueryRowContext(ctx, "SELECT "+asgCols+" FROM assignments WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return gk.Assignment{}, fmt.Errorf("assignment %q: %w", id, gk.ErrNotFound)
+	}
+	return a, mapErr(err)
+}
+
+func (s *Store) DeleteAssignment(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM assignments WHERE id = ?", id)
+	return requireAffected(res, err, fmt.Sprintf("assignment %q", id))
+}
+
+func (s *Store) AssignmentsBySubject(ctx context.Context, subject string) ([]gk.Assignment, error) {
+	return collect(ctx, s.db, scanAssignment,
+		"SELECT "+asgCols+" FROM assignments WHERE subject = ? ORDER BY created_at, id", subject)
+}
+
+func (s *Store) ListAssignments(ctx context.Context) ([]gk.Assignment, error) {
+	return collect(ctx, s.db, scanAssignment, "SELECT "+asgCols+" FROM assignments ORDER BY created_at, id")
+}
+
+// Delegations
+
+const delCols = "id, delegator, delegate, item, domain, not_before, not_after, redelegable, created_at"
+
+func scanDelegation(r scanner) (gk.Delegation, error) {
+	var d gk.Delegation
+	var nb, na, c sql.NullInt64
+	if err := r.Scan(&d.ID, &d.Delegator, &d.Delegate, &d.Item, &d.Domain, &nb, &na, &d.Redelegable, &c); err != nil {
+		return gk.Delegation{}, err
+	}
+	d.NotBefore, d.NotAfter, d.CreatedAt = decTime(nb), decTime(na), decTime(c)
+	return d, nil
+}
+
+func (s *Store) CreateDelegation(ctx context.Context, d gk.Delegation) error {
+	_, err := s.db.ExecContext(ctx, "INSERT INTO delegations ("+delCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		d.ID, d.Delegator, d.Delegate, d.Item, d.Domain, encTime(d.NotBefore), encTime(d.NotAfter), d.Redelegable, encTime(d.CreatedAt))
+	if err != nil {
+		return fmt.Errorf("delegation %q of %q: %w", d.ID, d.Item, mapErr(err))
+	}
+	return nil
+}
+
+func (s *Store) GetDelegation(ctx context.Context, id string) (gk.Delegation, error) {
+	d, err := scanDelegation(s.db.QueryRowContext(ctx, "SELECT "+delCols+" FROM delegations WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return gk.Delegation{}, fmt.Errorf("delegation %q: %w", id, gk.ErrNotFound)
+	}
+	return d, mapErr(err)
+}
+
+func (s *Store) DeleteDelegation(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM delegations WHERE id = ?", id)
+	return requireAffected(res, err, fmt.Sprintf("delegation %q", id))
+}
+
+func (s *Store) DelegationsTo(ctx context.Context, delegate string) ([]gk.Delegation, error) {
+	return collect(ctx, s.db, scanDelegation,
+		"SELECT "+delCols+" FROM delegations WHERE delegate = ? ORDER BY created_at, id", delegate)
+}
+
+func (s *Store) DelegationsFrom(ctx context.Context, delegator string) ([]gk.Delegation, error) {
+	return collect(ctx, s.db, scanDelegation,
+		"SELECT "+delCols+" FROM delegations WHERE delegator = ? ORDER BY created_at, id", delegator)
+}
+
+func (s *Store) ListDelegations(ctx context.Context) ([]gk.Delegation, error) {
+	return collect(ctx, s.db, scanDelegation, "SELECT "+delCols+" FROM delegations ORDER BY created_at, id")
+}
+
+// Approvals
+
+const reqCols = "id, requester, permission, domain, params_digest, status, created_at, expires_at, closed_at"
+
+func scanRequest(r scanner) (gk.ApprovalRequest, error) {
+	var a gk.ApprovalRequest
+	var c, e, cl sql.NullInt64
+	if err := r.Scan(&a.ID, &a.Requester, &a.Permission, &a.Domain, &a.ParamsDigest, &a.Status, &c, &e, &cl); err != nil {
+		return gk.ApprovalRequest{}, err
+	}
+	a.CreatedAt, a.ExpiresAt, a.ClosedAt = decTime(c), decTime(e), decTime(cl)
+	return a, nil
+}
+
+func (s *Store) CreateApprovalRequest(ctx context.Context, r gk.ApprovalRequest) error {
+	_, err := s.db.ExecContext(ctx, "INSERT INTO approval_requests ("+reqCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		r.ID, r.Requester, r.Permission, r.Domain, r.ParamsDigest, r.Status, encTime(r.CreatedAt), encTime(r.ExpiresAt), encTime(r.ClosedAt))
+	if err != nil {
+		return fmt.Errorf("approval request %q: %w", r.ID, mapErr(err))
+	}
+	return nil
+}
+
+func (s *Store) GetApprovalRequest(ctx context.Context, id string) (gk.ApprovalRequest, error) {
+	r, err := scanRequest(s.db.QueryRowContext(ctx, "SELECT "+reqCols+" FROM approval_requests WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return gk.ApprovalRequest{}, fmt.Errorf("approval request %q: %w", id, gk.ErrNotFound)
+	}
+	return r, mapErr(err)
+}
+
+func (s *Store) AddVote(ctx context.Context, v gk.Vote) error {
+	_, err := s.db.ExecContext(ctx, "INSERT INTO approval_votes (request_id, approver, approve, comment, at) VALUES (?, ?, ?, ?, ?)",
+		v.RequestID, v.Approver, v.Approve, v.Comment, encTime(v.At))
+	if err != nil {
+		return fmt.Errorf("vote by %q on %q: %w", v.Approver, v.RequestID, mapErr(err))
+	}
+	return nil
+}
+
+func scanVote(r scanner) (gk.Vote, error) {
+	var v gk.Vote
+	var at sql.NullInt64
+	if err := r.Scan(&v.RequestID, &v.Approver, &v.Approve, &v.Comment, &at); err != nil {
+		return gk.Vote{}, err
+	}
+	v.At = decTime(at)
+	return v, nil
+}
+
+func (s *Store) Votes(ctx context.Context, requestID string) ([]gk.Vote, error) {
+	return collect(ctx, s.db, scanVote,
+		"SELECT request_id, approver, approve, comment, at FROM approval_votes WHERE request_id = ? ORDER BY at, approver", requestID)
+}
+
+func (s *Store) TransitionApprovalRequest(ctx context.Context, id string, from, to gk.ApprovalStatus, closedAt time.Time) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var cur gk.ApprovalStatus
+		err := tx.QueryRowContext(ctx, "SELECT status FROM approval_requests WHERE id = ?", id).Scan(&cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("approval request %q: %w", id, gk.ErrNotFound)
+		}
+		if err != nil {
+			return mapErr(err)
+		}
+		if cur != from {
+			return fmt.Errorf("approval request %q is %s, not %s: %w", id, cur, from, gk.ErrConflict)
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE approval_requests SET status = ?, closed_at = ? WHERE id = ?", to, encTime(closedAt), id)
+		return mapErr(err)
+	})
+}
