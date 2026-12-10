@@ -370,6 +370,13 @@ func (e *evaluator) denied(holder string, as []Assignment) (bool, error) {
 		if !reach[a.Item] || !domainCovers(a.Domain, e.req.Domain) || !a.Window.Contains(e.now) {
 			continue
 		}
+		// Structural evaluation has no request params, so a deny that
+		// depends on its rule cannot be decided here. Skipping it only
+		// widens structural answers (Delegate, conditional lookups); every
+		// live Check still evaluates the rule and fails closed.
+		if e.structural && a.Rule != "" {
+			continue
+		}
 		ok, err := e.passes(a.Rule, e.ruleContext(holder, a.Item, &a))
 		if err != nil {
 			if cerr := e.ctx.Err(); cerr != nil {
