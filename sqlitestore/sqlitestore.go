@@ -20,8 +20,11 @@ import (
 //go:embed schema.sql
 var schemaV1 string
 
+//go:embed deny.sql
+var migrationDeny string
+
 // migrations[i] upgrades the schema from user_version i to i+1.
-var migrations = []string{schemaV1}
+var migrations = []string{schemaV1, migrationDeny}
 
 // Store is safe for concurrent use.
 type Store struct {
@@ -343,12 +346,12 @@ func (s *Store) Parents(ctx context.Context, name string) ([]string, error) {
 
 // Assignments
 
-const asgCols = "id, subject, item, domain, not_before, not_after, rule, delegable, created_at"
+const asgCols = "id, subject, item, domain, not_before, not_after, rule, delegable, deny, created_at"
 
 func scanAssignment(r scanner) (gk.Assignment, error) {
 	var a gk.Assignment
 	var nb, na, c nullTime
-	if err := r.Scan(&a.ID, &a.Subject, &a.Item, &a.Domain, &nb, &na, &a.Rule, &a.Delegable, &c); err != nil {
+	if err := r.Scan(&a.ID, &a.Subject, &a.Item, &a.Domain, &nb, &na, &a.Rule, &a.Delegable, &a.Deny, &c); err != nil {
 		return gk.Assignment{}, err
 	}
 	a.NotBefore, a.NotAfter, a.CreatedAt = nb.T, na.T, c.T
@@ -356,8 +359,8 @@ func scanAssignment(r scanner) (gk.Assignment, error) {
 }
 
 func (s *Store) CreateAssignment(ctx context.Context, a gk.Assignment) error {
-	_, err := s.db.ExecContext(ctx, "INSERT INTO assignments ("+asgCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		a.ID, a.Subject, a.Item, a.Domain, encTime(a.NotBefore), encTime(a.NotAfter), a.Rule, a.Delegable, encTime(a.CreatedAt))
+	_, err := s.db.ExecContext(ctx, "INSERT INTO assignments ("+asgCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		a.ID, a.Subject, a.Item, a.Domain, encTime(a.NotBefore), encTime(a.NotAfter), a.Rule, a.Delegable, a.Deny, encTime(a.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("assignment %q of %q: %w", a.ID, a.Item, mapErr(err))
 	}

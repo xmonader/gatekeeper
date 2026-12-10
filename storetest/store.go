@@ -174,7 +174,7 @@ func RunStore(t *testing.T, newStore Factory) {
 		a1 := gk.Assignment{ID: "a1", Subject: "alice", Item: "admin", Domain: "acme",
 			Window: gk.Window{NotBefore: ts(0), NotAfter: ts(60)}, Rule: "r", Delegable: true, CreatedAt: ts(2)}
 		a2 := gk.Assignment{ID: "a2", Subject: "alice", Item: "admin", CreatedAt: ts(1)}
-		a3 := gk.Assignment{ID: "a3", Subject: "bob", Item: "admin", CreatedAt: ts(0)}
+		a3 := gk.Assignment{ID: "a3", Subject: "bob", Item: "admin", Domain: "acme", Rule: "r", Deny: true, CreatedAt: ts(0)}
 		for _, a := range []gk.Assignment{a1, a2, a3} {
 			must(t, s.CreateAssignment(ctx, a))
 		}
@@ -185,6 +185,11 @@ func RunStore(t *testing.T, newStore Factory) {
 		must(t, err)
 		if !assignmentEqual(got, a1) {
 			t.Fatalf("GetAssignment = %+v, want %+v", got, a1)
+		}
+		got3, err := s.GetAssignment(ctx, "a3")
+		must(t, err)
+		if !assignmentEqual(got3, a3) || !got3.Deny {
+			t.Fatalf("deny GetAssignment = %+v, want %+v", got3, a3)
 		}
 		as, err := s.AssignmentsBySubject(ctx, "alice")
 		must(t, err)
@@ -345,7 +350,7 @@ func itemEqual(a, b gk.Item) bool {
 
 func assignmentEqual(a, b gk.Assignment) bool {
 	return a.ID == b.ID && a.Subject == b.Subject && a.Item == b.Item && a.Domain == b.Domain &&
-		windowEqual(a.Window, b.Window) && a.Rule == b.Rule && a.Delegable == b.Delegable &&
+		windowEqual(a.Window, b.Window) && a.Rule == b.Rule && a.Delegable == b.Delegable && a.Deny == b.Deny &&
 		timesEqual(a.CreatedAt, b.CreatedAt)
 }
 
