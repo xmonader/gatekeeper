@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"time"
 
@@ -20,8 +21,11 @@ import (
 //go:embed schema.sql
 var schemaV1 string
 
+//go:embed audit.sql
+var auditV2 string
+
 // migrations[i] upgrades the schema from user_version i to i+1.
-var migrations = []string{schemaV1}
+var migrations = []string{schemaV1, auditV2}
 
 // Store is safe for concurrent use.
 type Store struct {
@@ -192,6 +196,11 @@ func decPolicy(s sql.NullString) (*gk.ApprovalPolicy, error) {
 
 type scanner interface{ Scan(dest ...any) error }
 
+// rowQuerier is satisfied by *sql.DB and *sql.Tx.
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // collect runs a query and scans every row with scan.
 func collect[T any](ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -250,12 +259,23 @@ func (s *Store) CreateItem(ctx context.Context, it gk.Item) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, "INSERT INTO items ("+itemCols+") VALUES (?, ?, ?, ?, ?, ?, ?)",
-		it.Name, it.Type, it.Description, it.Rule, pol, encTime(it.CreatedAt), encTime(it.UpdatedAt))
-	if err != nil {
-		return fmt.Errorf("item %q: %w", it.Name, mapErr(err))
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "INSERT INTO items ("+itemCols+") VALUES (?, ?, ?, ?, ?, ?, ?)",
+			it.Name, it.Type, it.Description, it.Rule, pol, encTime(it.CreatedAt), encTime(it.UpdatedAt))
+		if err != nil {
+			return fmt.Errorf("item %q: %w", it.Name, mapErr(err))
+		}
+		return audit(ctx, tx, gk.AuditItemCreate, "", it.Name, "", it)
+	})
+}
+
+// getItem reads an item through q, which may be the database or a transaction.
+func getItem(ctx context.Context, q rowQuerier, name string) (gk.Item, error) {
+	it, err := scanItem(q.QueryRowContext(ctx, "SELECT "+itemCols+" FROM items WHERE name = ?", name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return gk.Item{}, fmt.Errorf("item %q: %w", name, gk.ErrNotFound)
 	}
-	return nil
+	return it, mapErr(err)
 }
 
 func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
@@ -263,23 +283,53 @@ func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx,
-		"UPDATE items SET type = ?, description = ?, rule = ?, approval = ?, created_at = ?, updated_at = ? WHERE name = ?",
-		it.Type, it.Description, it.Rule, pol, encTime(it.CreatedAt), encTime(it.UpdatedAt), it.Name)
-	return requireAffected(res, err, fmt.Sprintf("item %q", it.Name))
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		before, err := getItem(ctx, tx, it.Name)
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx,
+			"UPDATE items SET type = ?, description = ?, rule = ?, approval = ?, created_at = ?, updated_at = ? WHERE name = ?",
+			it.Type, it.Description, it.Rule, pol, encTime(it.CreatedAt), encTime(it.UpdatedAt), it.Name)
+		if err := requireAffected(res, err, fmt.Sprintf("item %q", it.Name)); err != nil {
+			return err
+		}
+		return audit(ctx, tx, gk.AuditItemUpdate, "", it.Name, "", gk.ItemUpdateDetail{Before: before, After: it})
+	})
 }
 
 func (s *Store) GetItem(ctx context.Context, name string) (gk.Item, error) {
-	it, err := scanItem(s.db.QueryRowContext(ctx, "SELECT "+itemCols+" FROM items WHERE name = ?", name))
-	if errors.Is(err, sql.ErrNoRows) {
-		return gk.Item{}, fmt.Errorf("item %q: %w", name, gk.ErrNotFound)
-	}
-	return it, mapErr(err)
+	return getItem(ctx, s.db, name)
 }
 
 func (s *Store) DeleteItem(ctx context.Context, name string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM items WHERE name = ?", name)
-	return requireAffected(res, err, fmt.Sprintf("item %q", name))
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		it, err := getItem(ctx, tx, name)
+		if err != nil {
+			return err
+		}
+		var c gk.CascadeCounts
+		counts := []struct {
+			dst   *int
+			query string
+			args  []any
+		}{
+			{&c.Edges, "SELECT COUNT(*) FROM item_children WHERE parent = ? OR child = ?", []any{name, name}},
+			{&c.Assignments, "SELECT COUNT(*) FROM assignments WHERE item = ?", []any{name}},
+			{&c.Delegations, "SELECT COUNT(*) FROM delegations WHERE item = ?", []any{name}},
+			{&c.ApprovalRequests, "SELECT COUNT(*) FROM approval_requests WHERE permission = ?", []any{name}},
+		}
+		for _, q := range counts {
+			if err := tx.QueryRowContext(ctx, q.query, q.args...).Scan(q.dst); err != nil {
+				return mapErr(err)
+			}
+		}
+		res, err := tx.ExecContext(ctx, "DELETE FROM items WHERE name = ?", name)
+		if err := requireAffected(res, err, fmt.Sprintf("item %q", name)); err != nil {
+			return err
+		}
+		return audit(ctx, tx, gk.AuditItemDelete, "", name, "", gk.ItemDeleteDetail{Item: it, Cascaded: c})
+	})
 }
 
 func (s *Store) ListItems(ctx context.Context) ([]gk.Item, error) {
@@ -324,13 +374,18 @@ func (s *Store) AddChild(ctx context.Context, parent, child string) error {
 		if _, err := tx.ExecContext(ctx, "INSERT INTO item_children (parent, child) VALUES (?, ?)", parent, child); err != nil {
 			return fmt.Errorf("edge %q -> %q: %w", parent, child, mapErr(err))
 		}
-		return nil
+		return audit(ctx, tx, gk.AuditEdgeAdd, "", parent, "", gk.EdgeDetail{Parent: parent, Child: child})
 	})
 }
 
 func (s *Store) RemoveChild(ctx context.Context, parent, child string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM item_children WHERE parent = ? AND child = ?", parent, child)
-	return requireAffected(res, err, fmt.Sprintf("edge %q -> %q", parent, child))
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "DELETE FROM item_children WHERE parent = ? AND child = ?", parent, child)
+		if err := requireAffected(res, err, fmt.Sprintf("edge %q -> %q", parent, child)); err != nil {
+			return err
+		}
+		return audit(ctx, tx, gk.AuditEdgeRemove, "", parent, "", gk.EdgeDetail{Parent: parent, Child: child})
+	})
 }
 
 func (s *Store) Children(ctx context.Context, name string) ([]string, error) {
@@ -356,16 +411,22 @@ func scanAssignment(r scanner) (gk.Assignment, error) {
 }
 
 func (s *Store) CreateAssignment(ctx context.Context, a gk.Assignment) error {
-	_, err := s.db.ExecContext(ctx, "INSERT INTO assignments ("+asgCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		a.ID, a.Subject, a.Item, a.Domain, encTime(a.NotBefore), encTime(a.NotAfter), a.Rule, a.Delegable, encTime(a.CreatedAt))
-	if err != nil {
-		return fmt.Errorf("assignment %q of %q: %w", a.ID, a.Item, mapErr(err))
-	}
-	return nil
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "INSERT INTO assignments ("+asgCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			a.ID, a.Subject, a.Item, a.Domain, encTime(a.NotBefore), encTime(a.NotAfter), a.Rule, a.Delegable, encTime(a.CreatedAt))
+		if err != nil {
+			return fmt.Errorf("assignment %q of %q: %w", a.ID, a.Item, mapErr(err))
+		}
+		return audit(ctx, tx, gk.AuditAssignmentCreate, a.Subject, a.Item, a.Domain, a)
+	})
 }
 
 func (s *Store) GetAssignment(ctx context.Context, id string) (gk.Assignment, error) {
-	a, err := scanAssignment(s.db.QueryRowContext(ctx, "SELECT "+asgCols+" FROM assignments WHERE id = ?", id))
+	return getAssignment(ctx, s.db, id)
+}
+
+func getAssignment(ctx context.Context, q rowQuerier, id string) (gk.Assignment, error) {
+	a, err := scanAssignment(q.QueryRowContext(ctx, "SELECT "+asgCols+" FROM assignments WHERE id = ?", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return gk.Assignment{}, fmt.Errorf("assignment %q: %w", id, gk.ErrNotFound)
 	}
@@ -373,8 +434,17 @@ func (s *Store) GetAssignment(ctx context.Context, id string) (gk.Assignment, er
 }
 
 func (s *Store) DeleteAssignment(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM assignments WHERE id = ?", id)
-	return requireAffected(res, err, fmt.Sprintf("assignment %q", id))
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		a, err := getAssignment(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, "DELETE FROM assignments WHERE id = ?", id)
+		if err := requireAffected(res, err, fmt.Sprintf("assignment %q", id)); err != nil {
+			return err
+		}
+		return audit(ctx, tx, gk.AuditAssignmentDelete, a.Subject, a.Item, a.Domain, a)
+	})
 }
 
 func (s *Store) AssignmentsBySubject(ctx context.Context, subject string) ([]gk.Assignment, error) {
@@ -401,16 +471,22 @@ func scanDelegation(r scanner) (gk.Delegation, error) {
 }
 
 func (s *Store) CreateDelegation(ctx context.Context, d gk.Delegation) error {
-	_, err := s.db.ExecContext(ctx, "INSERT INTO delegations ("+delCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		d.ID, d.Delegator, d.Delegate, d.Item, d.Domain, encTime(d.NotBefore), encTime(d.NotAfter), d.Redelegable, encTime(d.CreatedAt))
-	if err != nil {
-		return fmt.Errorf("delegation %q of %q: %w", d.ID, d.Item, mapErr(err))
-	}
-	return nil
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "INSERT INTO delegations ("+delCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			d.ID, d.Delegator, d.Delegate, d.Item, d.Domain, encTime(d.NotBefore), encTime(d.NotAfter), d.Redelegable, encTime(d.CreatedAt))
+		if err != nil {
+			return fmt.Errorf("delegation %q of %q: %w", d.ID, d.Item, mapErr(err))
+		}
+		return audit(ctx, tx, gk.AuditDelegationCreate, d.Delegate, d.Item, d.Domain, d)
+	})
 }
 
 func (s *Store) GetDelegation(ctx context.Context, id string) (gk.Delegation, error) {
-	d, err := scanDelegation(s.db.QueryRowContext(ctx, "SELECT "+delCols+" FROM delegations WHERE id = ?", id))
+	return getDelegation(ctx, s.db, id)
+}
+
+func getDelegation(ctx context.Context, q rowQuerier, id string) (gk.Delegation, error) {
+	d, err := scanDelegation(q.QueryRowContext(ctx, "SELECT "+delCols+" FROM delegations WHERE id = ?", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return gk.Delegation{}, fmt.Errorf("delegation %q: %w", id, gk.ErrNotFound)
 	}
@@ -418,8 +494,17 @@ func (s *Store) GetDelegation(ctx context.Context, id string) (gk.Delegation, er
 }
 
 func (s *Store) DeleteDelegation(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, "DELETE FROM delegations WHERE id = ?", id)
-	return requireAffected(res, err, fmt.Sprintf("delegation %q", id))
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		d, err := getDelegation(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, "DELETE FROM delegations WHERE id = ?", id)
+		if err := requireAffected(res, err, fmt.Sprintf("delegation %q", id)); err != nil {
+			return err
+		}
+		return audit(ctx, tx, gk.AuditDelegationDelete, d.Delegate, d.Item, d.Domain, d)
+	})
 }
 
 func (s *Store) DelegationsTo(ctx context.Context, delegate string) ([]gk.Delegation, error) {
@@ -451,16 +536,22 @@ func scanRequest(r scanner) (gk.ApprovalRequest, error) {
 }
 
 func (s *Store) CreateApprovalRequest(ctx context.Context, r gk.ApprovalRequest) error {
-	_, err := s.db.ExecContext(ctx, "INSERT INTO approval_requests ("+reqCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		r.ID, r.Requester, r.Permission, r.Domain, r.ParamsDigest, r.Status, encTime(r.CreatedAt), encTime(r.ExpiresAt), encTime(r.ClosedAt))
-	if err != nil {
-		return fmt.Errorf("approval request %q: %w", r.ID, mapErr(err))
-	}
-	return nil
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "INSERT INTO approval_requests ("+reqCols+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			r.ID, r.Requester, r.Permission, r.Domain, r.ParamsDigest, r.Status, encTime(r.CreatedAt), encTime(r.ExpiresAt), encTime(r.ClosedAt))
+		if err != nil {
+			return fmt.Errorf("approval request %q: %w", r.ID, mapErr(err))
+		}
+		return audit(ctx, tx, gk.AuditApprovalRequest, r.Requester, r.Permission, r.Domain, r)
+	})
 }
 
 func (s *Store) GetApprovalRequest(ctx context.Context, id string) (gk.ApprovalRequest, error) {
-	r, err := scanRequest(s.db.QueryRowContext(ctx, "SELECT "+reqCols+" FROM approval_requests WHERE id = ?", id))
+	return getRequest(ctx, s.db, id)
+}
+
+func getRequest(ctx context.Context, q rowQuerier, id string) (gk.ApprovalRequest, error) {
+	r, err := scanRequest(q.QueryRowContext(ctx, "SELECT "+reqCols+" FROM approval_requests WHERE id = ?", id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return gk.ApprovalRequest{}, fmt.Errorf("approval request %q: %w", id, gk.ErrNotFound)
 	}
@@ -468,12 +559,19 @@ func (s *Store) GetApprovalRequest(ctx context.Context, id string) (gk.ApprovalR
 }
 
 func (s *Store) AddVote(ctx context.Context, v gk.Vote) error {
-	_, err := s.db.ExecContext(ctx, "INSERT INTO approval_votes (request_id, approver, approve, comment, at) VALUES (?, ?, ?, ?, ?)",
-		v.RequestID, v.Approver, v.Approve, v.Comment, encTime(v.At))
-	if err != nil {
-		return fmt.Errorf("vote by %q on %q: %w", v.Approver, v.RequestID, mapErr(err))
-	}
-	return nil
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		req, err := getRequest(ctx, tx, v.RequestID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "INSERT INTO approval_votes (request_id, approver, approve, comment, at) VALUES (?, ?, ?, ?, ?)",
+			v.RequestID, v.Approver, v.Approve, v.Comment, encTime(v.At))
+		if err != nil {
+			return fmt.Errorf("vote by %q on %q: %w", v.Approver, v.RequestID, mapErr(err))
+		}
+		return audit(ctx, tx, gk.AuditApprovalVote, v.Approver, req.Permission, req.Domain,
+			gk.VoteDetail{Vote: v, Permission: req.Permission})
+	})
 }
 
 func scanVote(r scanner) (gk.Vote, error) {
@@ -493,18 +591,103 @@ func (s *Store) Votes(ctx context.Context, requestID string) ([]gk.Vote, error) 
 
 func (s *Store) TransitionApprovalRequest(ctx context.Context, id string, from, to gk.ApprovalStatus, closedAt time.Time) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		var cur gk.ApprovalStatus
-		err := tx.QueryRowContext(ctx, "SELECT status FROM approval_requests WHERE id = ?", id).Scan(&cur)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("approval request %q: %w", id, gk.ErrNotFound)
-		}
+		req, err := getRequest(ctx, tx, id)
 		if err != nil {
+			return err
+		}
+		if req.Status != from {
+			return fmt.Errorf("approval request %q is %s, not %s: %w", id, req.Status, from, gk.ErrConflict)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE approval_requests SET status = ?, closed_at = ? WHERE id = ?", to, encTime(closedAt), id); err != nil {
 			return mapErr(err)
 		}
-		if cur != from {
-			return fmt.Errorf("approval request %q is %s, not %s: %w", id, cur, from, gk.ErrConflict)
-		}
-		_, err = tx.ExecContext(ctx, "UPDATE approval_requests SET status = ?, closed_at = ? WHERE id = ?", to, encTime(closedAt), id)
-		return mapErr(err)
+		return audit(ctx, tx, gk.TransitionAction(to), req.Requester, req.Permission, req.Domain,
+			gk.TransitionDetail{RequestID: id, From: from.String(), To: to.String(), ClosedAt: closedAt})
 	})
+}
+
+// Audit
+
+// audit appends an entry inside tx, so it commits or rolls back with the
+// mutation it describes.
+func audit(ctx context.Context, tx *sql.Tx, action gk.AuditAction, subject, item, domain string, detail any) error {
+	e, err := gk.NewAuditEntry(ctx, action, subject, item, domain, detail)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO audit_log (at, actor, action, subject, item, domain, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		encTime(e.At), e.Actor, string(e.Action), e.Subject, e.Item, e.Domain, string(e.Detail))
+	if err != nil {
+		return fmt.Errorf("sqlitestore: write audit entry %s: %w", action, mapErr(err))
+	}
+	return nil
+}
+
+func scanAudit(r scanner) (gk.AuditEntry, error) {
+	var e gk.AuditEntry
+	var seq int64
+	var at nullTime
+	var action, detail string
+	if err := r.Scan(&seq, &at, &e.Actor, &action, &e.Subject, &e.Item, &e.Domain, &detail); err != nil {
+		return gk.AuditEntry{}, err
+	}
+	e.Seq, e.At, e.Action, e.Detail = uint64(seq), at.T, gk.AuditAction(action), json.RawMessage(detail)
+	return e, nil
+}
+
+func (s *Store) ListAudit(ctx context.Context, f gk.AuditFilter) ([]gk.AuditEntry, error) {
+	q := "SELECT seq, at, actor, action, subject, item, domain, detail FROM audit_log WHERE seq > ?"
+	if f.AfterSeq > math.MaxInt64 {
+		return []gk.AuditEntry{}, nil
+	}
+	args := []any{int64(f.AfterSeq)}
+	if f.Subject != "" {
+		q += " AND subject = ?"
+		args = append(args, f.Subject)
+	}
+	if f.Item != "" {
+		q += " AND item = ?"
+		args = append(args, f.Item)
+	}
+	if f.Action != "" {
+		q += " AND action = ?"
+		args = append(args, string(f.Action))
+	}
+	if !f.Since.IsZero() {
+		q += " AND at >= ?"
+		args = append(args, encTime(f.Since))
+	}
+	if !f.Until.IsZero() {
+		q += " AND at < ?"
+		args = append(args, encTime(f.Until))
+	}
+	q += " ORDER BY seq LIMIT ?"
+	args = append(args, f.ClampedLimit())
+	return collect(ctx, s.db, scanAudit, q, args...)
+}
+
+// LatestAuditSeq reads the AUTOINCREMENT high-water mark rather than
+// MAX(seq), so it keeps its value after PruneAudit empties the table.
+func (s *Store) LatestAuditSeq(ctx context.Context) (uint64, error) {
+	var seq int64
+	err := s.db.QueryRowContext(ctx, "SELECT seq FROM sqlite_sequence WHERE name = 'audit_log'").Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("sqlitestore: latest audit seq: %w", mapErr(err))
+	}
+	return uint64(seq), nil
+}
+
+func (s *Store) PruneAudit(ctx context.Context, before time.Time) (int, error) {
+	if before.IsZero() {
+		return 0, nil
+	}
+	res, err := s.db.ExecContext(ctx, "DELETE FROM audit_log WHERE at < ?", encTime(before))
+	if err != nil {
+		return 0, fmt.Errorf("sqlitestore: prune audit: %w", mapErr(err))
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }
