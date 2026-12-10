@@ -113,6 +113,24 @@ Constraints:
 - Deleting a permission deletes its approval requests and votes.
 - Rules on the approver permission are evaluated without request parameters, because the request stores only the digest.
 
+## Audit log
+
+Every state change is recorded with who made it, when, and what changed: item create/update/delete, hierarchy edges, assignments, delegations, approval requests, votes and their consume/reject transitions. The store writes the entry in the same transaction as the change (memstore: under the same lock), so a failed change leaves no entry and a successful one always has exactly one.
+
+```go
+ctx = gatekeeper.WithActor(ctx, "user:alice")          // who is acting; "" if you omit it
+m.Assign(ctx, gatekeeper.Assignment{...})
+
+page, _ := m.ListAudit(ctx, gatekeeper.AuditFilter{Subject: "bob", Action: gatekeeper.AuditAssignmentCreate, Limit: 100})
+next, _ := m.ListAudit(ctx, gatekeeper.AuditFilter{AfterSeq: page[len(page)-1].Seq}) // page with AfterSeq
+```
+
+- Entries have a strictly increasing `Seq` assigned by the store, the Manager clock time, the actor, an action, subject, item, domain, and `Detail` JSON (the full created or deleted record; before and after for updates; cascade counts for item deletes).
+- `ListAudit` returns ascending by `Seq`, at most 1000 per call. Filters: `AfterSeq`, `Subject`, `Item`, `Action`, `Since` (inclusive), `Until` (exclusive).
+- `LatestAuditSeq` changes on every mutation, so it works as a revision number for cache invalidation. `PruneAudit(ctx, before)` deletes old entries without ever reusing a `Seq`.
+- Audit rows have no foreign key to items; deleting an item keeps its history. In SQLite the table is append-only except for `PruneAudit` (an `UPDATE` trigger aborts edits).
+- Writes made directly on a `Store` still produce entries, with the actor and time taken from the context you pass (time falls back to now).
+
 ## Backends
 
 | Package | Use |
