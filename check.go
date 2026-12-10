@@ -85,10 +85,17 @@ func (g *Grant) Root() *Grant {
 // It fails closed: any error comes with a Deny decision. An unknown item
 // yields ErrNotFound so typos surface instead of silently denying.
 func (m *Manager) Check(ctx context.Context, req Request) (Decision, error) {
+	return m.decide(ctx, req, "")
+}
+
+// decide is Check with an optional subject that may not appear anywhere in
+// a delegation chain (used to keep requesters out of approver chains).
+func (m *Manager) decide(ctx context.Context, req Request, exclude string) (Decision, error) {
 	if err := req.validate(); err != nil {
 		return Decision{}, err
 	}
 	e := m.newEvaluator(ctx, req)
+	e.exclude = exclude
 	it, err := e.item(req.Item)
 	if err != nil {
 		return Decision{}, err
@@ -118,6 +125,8 @@ type evaluator struct {
 	// structural skips rules: it answers "could this subject hold the
 	// item" without request parameters.
 	structural bool
+	// exclude, if set, is a subject no delegation chain may pass through.
+	exclude string
 }
 
 func (m *Manager) newEvaluator(ctx context.Context, req Request) *evaluator {
@@ -264,7 +273,7 @@ func (e *evaluator) holdsViaDelegation(holder, target string, depth int, delegab
 		if !ok || !domainCovers(d.Domain, e.req.Domain) || !d.Window.Contains(e.now) {
 			continue
 		}
-		if (delegableOnly && !d.Redelegable) || e.visiting[d.Delegator] {
+		if (delegableOnly && !d.Redelegable) || e.visiting[d.Delegator] || d.Delegator == e.exclude {
 			continue
 		}
 		// The delegator must still hold the target itself, delegably. This

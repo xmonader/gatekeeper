@@ -151,21 +151,28 @@ func (m *Manager) openRequest(ctx context.Context, id string, now time.Time) (Ap
 // eligibleApprover returns the grant that makes approver eligible to vote
 // on r right now. It fails with ErrSelfApproval or ErrNotApprover when they
 // are not eligible, or with another error if the check itself failed.
+//
+// The approver's grant is searched with the requester excluded from every
+// delegation chain, so neither a chain through the requester counts nor
+// can the requester's own delegation hide a legitimate one.
 func (m *Manager) eligibleApprover(ctx context.Context, r ApprovalRequest, p ApprovalPolicy, approver string) (*Grant, error) {
 	if approver == r.Requester {
 		return nil, ErrSelfApproval
 	}
-	dec, err := m.Check(ctx, Request{Subject: approver, Item: p.ApproverPermission, Domain: r.Domain})
+	req := Request{Subject: approver, Item: p.ApproverPermission, Domain: r.Domain}
+	dec, err := m.decide(ctx, req, r.Requester)
 	if err != nil {
 		return nil, err
 	}
 	if dec.Effect != Allow {
+		viaRequester, err := m.Check(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if viaRequester.Effect == Allow {
+			return nil, fmt.Errorf("%q holds %q only through the requester: %w", approver, p.ApproverPermission, ErrSelfApproval)
+		}
 		return nil, fmt.Errorf("%q lacks %q: %w", approver, p.ApproverPermission, ErrNotApprover)
-	}
-	// The requester delegating approval rights to a friend is still the
-	// requester approving.
-	if dec.Grant.Root().Holder == r.Requester {
-		return nil, fmt.Errorf("%q approves through the requester's delegation: %w", approver, ErrSelfApproval)
 	}
 	if dec.Grant.Delegation != nil && !p.AllowDelegatedApprovers {
 		return nil, fmt.Errorf("%q holds %q only by delegation: %w", approver, p.ApproverPermission, ErrNotApprover)

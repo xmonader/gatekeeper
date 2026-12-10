@@ -816,6 +816,45 @@ func RunManager(t *testing.T, newStore Factory) {
 			Window: gk.Window{NotAfter: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}})
 		wantErr(t, err, gk.ErrInvalid)
 	})
+
+	t.Run("RequesterInMiddleOfApproverChain", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour, AllowDelegatedApprovers: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "boss1", Delegate: "alice", Item: "wire:approve", Domain: "acme", Redelegable: true})
+		must(t, err)
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "buddy", Item: "wire:approve", Domain: "acme"})
+		must(t, err)
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "buddy", true, "")
+		wantErr(t, err, gk.ErrSelfApproval)
+		_, err = e.m.ConsumeApproval(e.ctx, r.ID, req)
+		wantErr(t, err, gk.ErrInsufficientApprovals)
+	})
+
+	t.Run("RequesterCannotShadowLegitApprover", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 2, ApproverPermission: "wire:approve", TTL: time.Hour, AllowDelegatedApprovers: true})
+		e.assign(gk.Assignment{Subject: "alice", Item: "wire:approve", Domain: "acme", Delegable: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "deputy", Item: "wire:approve", Domain: "acme"})
+		must(t, err)
+		e.clock.Advance(time.Second)
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "boss1", Delegate: "deputy", Item: "wire:approve", Domain: "acme"})
+		must(t, err)
+		req := gk.Request{Subject: "alice", Item: "wire:send", Domain: "acme"}
+		r, err := e.m.RequestApproval(e.ctx, req)
+		must(t, err)
+		_, err = e.m.Vote(e.ctx, r.ID, "deputy", true, "")
+		must(t, err) // eligible through boss1, not through alice
+		_, err = e.m.Vote(e.ctx, r.ID, "boss1", true, "")
+		must(t, err)
+		st, err := e.m.GetApproval(e.ctx, r.ID)
+		must(t, err)
+		if st.Approvals != 1 {
+			t.Fatalf("deputy and boss1 share root boss1; approvals = %d, want 1", st.Approvals)
+		}
+	})
 }
 
 // wire sets up a protected wire:send permission in domain acme: alice may
