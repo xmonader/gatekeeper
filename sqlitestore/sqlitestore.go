@@ -20,8 +20,11 @@ import (
 //go:embed schema.sql
 var schemaV1 string
 
+//go:embed lookup.sql
+var schemaV2 string
+
 // migrations[i] upgrades the schema from user_version i to i+1.
-var migrations = []string{schemaV1}
+var migrations = []string{schemaV1, schemaV2}
 
 // Store is safe for concurrent use.
 type Store struct {
@@ -507,4 +510,14 @@ func (s *Store) TransitionApprovalRequest(ctx context.Context, id string, from, 
 		_, err = tx.ExecContext(ctx, "UPDATE approval_requests SET status = ?, closed_at = ? WHERE id = ?", to, encTime(closedAt), id)
 		return mapErr(err)
 	})
+}
+
+func (s *Store) AssignmentsByItem(ctx context.Context, item string) ([]gk.Assignment, error) {
+	return collect(ctx, s.db, scanAssignment,
+		"SELECT "+asgCols+" FROM assignments WHERE item = ? ORDER BY created_at, id", item)
+}
+
+func (s *Store) DelegationsByItem(ctx context.Context, item string) ([]gk.Delegation, error) {
+	return collect(ctx, s.db, scanDelegation,
+		"SELECT "+delCols+" FROM delegations WHERE item = ? ORDER BY created_at, id", item)
 }

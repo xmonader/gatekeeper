@@ -64,4 +64,10 @@ type Store interface {
 	// `from` to `to`, setting ClosedAt. It fails with ErrConflict if the
 	// current status is not `from`.
 	TransitionApprovalRequest(ctx context.Context, id string, from, to ApprovalStatus, closedAt time.Time) error
+
+	// Reverse lookups. Both return only rows whose Item is exactly the
+	// given name (no hierarchy expansion), ordered by CreatedAt then ID,
+	// and an empty slice for an unknown item.
+	AssignmentsByItem(ctx context.Context, item string) ([]Assignment, error)
+	DelegationsByItem(ctx context.Context, item string) ([]Delegation, error)
 }

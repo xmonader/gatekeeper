@@ -34,10 +34,12 @@ type Store struct {
 
 	assignments map[string]gk.Assignment
 	asgBySubj   map[string]set
+	asgByItem   map[string]set
 
 	delegations map[string]gk.Delegation
 	delByTo     map[string]set
 	delByFrom   map[string]set
+	delByItem   map[string]set
 
 	requests map[string]gk.ApprovalRequest
 	votes    map[string][]gk.Vote
@@ -53,9 +55,11 @@ func New() *Store {
 		parents:     map[string]set{},
 		assignments: map[string]gk.Assignment{},
 		asgBySubj:   map[string]set{},
+		asgByItem:   map[string]set{},
 		delegations: map[string]gk.Delegation{},
 		delByTo:     map[string]set{},
 		delByFrom:   map[string]set{},
+		delByItem:   map[string]set{},
 		requests:    map[string]gk.ApprovalRequest{},
 		votes:       map[string][]gk.Vote{},
 	}
@@ -254,6 +258,7 @@ func (s *Store) CreateAssignment(_ context.Context, a gk.Assignment) error {
 	}
 	s.assignments[a.ID] = a
 	addTo(s.asgBySubj, a.Subject, a.ID)
+	addTo(s.asgByItem, a.Item, a.ID)
 	return nil
 }
 
@@ -271,6 +276,7 @@ func (s *Store) deleteAssignmentLocked(id string) {
 	a := s.assignments[id]
 	delete(s.assignments, id)
 	delFrom(s.asgBySubj, a.Subject, id)
+	delFrom(s.asgByItem, a.Item, id)
 }
 
 func (s *Store) DeleteAssignment(_ context.Context, id string) error {
@@ -317,6 +323,7 @@ func (s *Store) CreateDelegation(_ context.Context, d gk.Delegation) error {
 	s.delegations[d.ID] = d
 	addTo(s.delByTo, d.Delegate, d.ID)
 	addTo(s.delByFrom, d.Delegator, d.ID)
+	addTo(s.delByItem, d.Item, d.ID)
 	return nil
 }
 
@@ -335,6 +342,7 @@ func (s *Store) deleteDelegationLocked(id string) {
 	delete(s.delegations, id)
 	delFrom(s.delByTo, d.Delegate, id)
 	delFrom(s.delByFrom, d.Delegator, id)
+	delFrom(s.delByItem, d.Item, id)
 }
 
 func (s *Store) DeleteDelegation(_ context.Context, id string) error {
@@ -444,4 +452,21 @@ func (s *Store) TransitionApprovalRequest(_ context.Context, id string, from, to
 	r.ClosedAt = closedAt
 	s.requests[id] = r
 	return nil
+}
+
+func (s *Store) AssignmentsByItem(_ context.Context, item string) ([]gk.Assignment, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]gk.Assignment, 0, len(s.asgByItem[item]))
+	for id := range s.asgByItem[item] {
+		out = append(out, s.assignments[id])
+	}
+	sortAssignments(out)
+	return out, nil
+}
+
+func (s *Store) DelegationsByItem(_ context.Context, item string) ([]gk.Delegation, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.delegationsIn(s.delByItem[item]), nil
 }

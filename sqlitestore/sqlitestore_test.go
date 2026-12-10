@@ -3,6 +3,7 @@ package sqlitestore_test
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -82,5 +83,34 @@ func TestRefusesNewerSchema(t *testing.T) {
 	db.Close()
 	if _, err := sqlitestore.Open(path); err == nil || !strings.Contains(err.Error(), "newer than supported") {
 		t.Fatalf("Open on future schema = %v", err)
+	}
+}
+
+func TestMigratesV1Database(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gk.db")
+	v1, err := os.ReadFile("schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		string(v1),
+		"PRAGMA user_version = 1",
+		"INSERT INTO items (name, type) VALUES ('r', 1)",
+		"INSERT INTO assignments (id, subject, item, domain, delegable) VALUES ('a1', 'u', 'r', '', 0)",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	db.Close()
+
+	s := open(t, path)
+	as, err := s.AssignmentsByItem(context.Background(), "r")
+	if err != nil || len(as) != 1 || as[0].ID != "a1" {
+		t.Fatalf("AssignmentsByItem after v1->v2 migration = %v, %v", as, err)
 	}
 }
