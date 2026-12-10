@@ -1,0 +1,62 @@
+package gatekeeper
+
+import (
+	"context"
+	"time"
+)
+
+// Store persists gatekeeper state. Implementations must be safe for
+// concurrent use and must return copies, never shared mutable state.
+// List methods return results in a deterministic order: items, children
+// and parents by name; assignments, delegations and votes by creation time
+// then ID.
+//
+// Stores enforce structural integrity (existence, uniqueness, acyclicity,
+// cascades). Business rules such as item-type compatibility live in Manager.
+type Store interface {
+	// CreateItem fails with ErrExists if the name is taken.
+	CreateItem(ctx context.Context, it Item) error
+	// UpdateItem replaces the stored item; ErrNotFound if missing.
+	UpdateItem(ctx context.Context, it Item) error
+	GetItem(ctx context.Context, name string) (Item, error)
+	// DeleteItem removes the item with its hierarchy edges, assignments and
+	// delegations.
+	DeleteItem(ctx context.Context, name string) error
+	ListItems(ctx context.Context) ([]Item, error)
+
+	// AddChild fails with ErrNotFound if either item is missing, ErrExists
+	// if the edge exists, ErrCycle if it would create a cycle. The cycle
+	// check and insert must be atomic.
+	AddChild(ctx context.Context, parent, child string) error
+	RemoveChild(ctx context.Context, parent, child string) error
+	Children(ctx context.Context, name string) ([]string, error)
+	Parents(ctx context.Context, name string) ([]string, error)
+
+	// CreateAssignment fails with ErrNotFound if the item is missing and
+	// ErrExists if the ID is taken.
+	CreateAssignment(ctx context.Context, a Assignment) error
+	GetAssignment(ctx context.Context, id string) (Assignment, error)
+	DeleteAssignment(ctx context.Context, id string) error
+	AssignmentsBySubject(ctx context.Context, subject string) ([]Assignment, error)
+	ListAssignments(ctx context.Context) ([]Assignment, error)
+
+	// CreateDelegation fails with ErrNotFound if the item is missing and
+	// ErrExists if the ID is taken.
+	CreateDelegation(ctx context.Context, d Delegation) error
+	GetDelegation(ctx context.Context, id string) (Delegation, error)
+	DeleteDelegation(ctx context.Context, id string) error
+	DelegationsTo(ctx context.Context, delegate string) ([]Delegation, error)
+	DelegationsFrom(ctx context.Context, delegator string) ([]Delegation, error)
+	ListDelegations(ctx context.Context) ([]Delegation, error)
+
+	CreateApprovalRequest(ctx context.Context, r ApprovalRequest) error
+	GetApprovalRequest(ctx context.Context, id string) (ApprovalRequest, error)
+	// AddVote fails with ErrNotFound if the request is missing and
+	// ErrExists if the approver already voted.
+	AddVote(ctx context.Context, v Vote) error
+	Votes(ctx context.Context, requestID string) ([]Vote, error)
+	// TransitionApprovalRequest atomically moves a request from status
+	// `from` to `to`, setting ClosedAt. It fails with ErrConflict if the
+	// current status is not `from`.
+	TransitionApprovalRequest(ctx context.Context, id string, from, to ApprovalStatus, closedAt time.Time) error
+}
