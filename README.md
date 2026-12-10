@@ -162,6 +162,22 @@ m := gatekeeper.New(store)
 - If you wrap the cache in your own `Store` decorator, forward `Sync` (implement `gatekeeper.Syncer`). `Manager` finds it by type assertion, and a wrapper that hides it silently disables cross-process invalidation.
 - Pass the cache, not the raw store, to every `Manager` in the process. Writes that bypass it (another process, or the inner store directly) are seen only through the revision probe.
 
+## Lookups
+
+Reverse queries for admin screens and filtered lists. Every result is confirmed by the same evaluation `Check` runs, so a lookup never lists an allowed subject or item that `Check` would deny.
+
+```go
+who, _ := m.Subjects(ctx, "posts:update", "acme", gatekeeper.LookupOptions{})   // []SubjectAccess, by subject
+what, _ := m.Permissions(ctx, "alice", "acme", gatekeeper.LookupOptions{})      // []ItemAccess, roles and permissions, by name
+ok, _ := m.Filter(ctx, gatekeeper.Request{Subject: "alice", Item: "posts:update", Domain: "acme"}, posts) // []bool per candidate Params
+```
+
+- Each entry carries the `Effect` (`Allow` or `NeedsApproval`) and the `Grant` that explains it, including delegation chains.
+- Rules need `Params`. A path guarded by a rule that fails for the given `Params` is excluded. Set `LookupOptions.IncludeConditional` to list it anyway with `Conditional: true`: the holder has the item "if the rules pass", which suits "edit own posts" in a UI. Conditional entries are the ones `Check` denies for those `Params` but would allow with every rule passing.
+- `Filter` returns true only for `Allow`. `Request.Params` must be nil because each candidate supplies its own. Hierarchy, assignment and delegation reads are shared across candidates, rules run per candidate.
+- Candidates come from indexed store lookups (`Store.AssignmentsByItem`, `Store.DelegationsByItem`). Cost is one `Check`-equivalent evaluation per candidate; `Permissions` is O(descendants x ancestors) on a dense hierarchy. Pass a context with a deadline to bound it. A rule error fails the whole query.
+- Results are not a transaction snapshot: concurrent writes may or may not show up.
+
 ## Backends
 
 | Package | Use |

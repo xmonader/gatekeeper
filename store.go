@@ -90,4 +90,10 @@ type Store interface {
 	// PruneAudit deletes entries with At before the given time and reports
 	// how many. Seq numbers are never reused.
 	PruneAudit(ctx context.Context, before time.Time) (int, error)
+
+	// Reverse lookups. Both return only rows whose Item is exactly the
+	// given name (no hierarchy expansion), ordered by CreatedAt then ID,
+	// and an empty slice for an unknown item.
+	AssignmentsByItem(ctx context.Context, item string) ([]Assignment, error)
+	DelegationsByItem(ctx context.Context, item string) ([]Delegation, error)
 }

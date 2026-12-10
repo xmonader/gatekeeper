@@ -117,4 +117,8 @@ func TestUpgradesV1DatabaseKeepingAssignmentsAsAllows(t *testing.T) {
 	if a.Deny || !a.Delegable {
 		t.Fatalf("upgraded assignment = %+v, want allow and delegable", a)
 	}
+	as, err := s.AssignmentsByItem(context.Background(), "admin")
+	if err != nil || len(as) != 1 || as[0].ID != "old" {
+		t.Fatalf("AssignmentsByItem after upgrade = %v, %v", as, err)
+	}
 }

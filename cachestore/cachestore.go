@@ -345,3 +345,11 @@ func (s *Store) ListAudit(ctx context.Context, f gk.AuditFilter) ([]gk.AuditEntr
 func (s *Store) LatestAuditSeq(ctx context.Context) (uint64, error) {
 	return s.inner.LatestAuditSeq(ctx)
 }
+
+func (s *Store) AssignmentsByItem(ctx context.Context, item string) ([]gk.Assignment, error) {
+	return s.inner.AssignmentsByItem(ctx, item)
+}
+
+func (s *Store) DelegationsByItem(ctx context.Context, item string) ([]gk.Delegation, error) {
+	return s.inner.DelegationsByItem(ctx, item)
+}

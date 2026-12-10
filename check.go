@@ -94,10 +94,19 @@ func (m *Manager) Check(ctx context.Context, req Request) (Decision, error) {
 // decide is Check with an optional subject that may not appear anywhere in
 // a delegation chain (used to keep requesters out of approver chains).
 func (m *Manager) decide(ctx context.Context, req Request, exclude string) (Decision, error) {
+	return m.decideIn(ctx, req, exclude, m.store, m.clock(), false)
+}
+
+// decideIn is decide reading through store at the fixed time now. Reverse
+// queries pass a caching store and one shared instant so every candidate is
+// confirmed by exactly the evaluation Check performs. structural skips
+// rules (see evaluator.structural).
+func (m *Manager) decideIn(ctx context.Context, req Request, exclude string, store Store, now time.Time, structural bool) (Decision, error) {
 	if err := req.validate(); err != nil {
 		return Decision{}, err
 	}
 	e := m.newEvaluator(ctx, req)
+	e.store, e.now, e.structural = store, now, structural
 	e.exclude = exclude
 	it, err := e.item(req.Item)
 	if err != nil {
@@ -117,6 +126,7 @@ func (m *Manager) decide(ctx context.Context, req Request, exclude string) (Deci
 // caches of hierarchy lookups.
 type evaluator struct {
 	m       *Manager
+	store   Store
 	ctx     context.Context
 	now     time.Time
 	req     Request
@@ -137,7 +147,7 @@ type evaluator struct {
 
 func (m *Manager) newEvaluator(ctx context.Context, req Request) *evaluator {
 	return &evaluator{
-		m: m, ctx: ctx, now: m.clock(), req: req,
+		m: m, store: m.store, ctx: ctx, now: m.clock(), req: req,
 		items: map[string]Item{}, parents: map[string][]string{}, visiting: map[string]bool{},
 		memoNeg: map[memoKey]int{},
 	}
@@ -147,7 +157,7 @@ func (e *evaluator) item(name string) (Item, error) {
 	if it, ok := e.items[name]; ok {
 		return it, nil
 	}
-	it, err := e.m.store.GetItem(e.ctx, name)
+	it, err := e.store.GetItem(e.ctx, name)
 	if err != nil {
 		return Item{}, err
 	}
@@ -159,7 +169,7 @@ func (e *evaluator) parentsOf(name string) ([]string, error) {
 	if ps, ok := e.parents[name]; ok {
 		return ps, nil
 	}
-	ps, err := e.m.store.Parents(e.ctx, name)
+	ps, err := e.store.Parents(e.ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +286,7 @@ func (e *evaluator) holdsUncached(holder string, depth int, delegableOnly bool) 
 	if err != nil {
 		return nil, false, err
 	}
-	as, err := e.m.store.AssignmentsBySubject(e.ctx, holder)
+	as, err := e.store.AssignmentsBySubject(e.ctx, holder)
 	if err != nil {
 		return nil, false, err
 	}
@@ -375,7 +385,7 @@ func (e *evaluator) denied(holder string, as []Assignment) (bool, error) {
 }
 
 func (e *evaluator) holdsViaDelegation(holder string, depth int, delegableOnly bool, anc map[string][]string) (*Grant, bool, error) {
-	ds, err := e.m.store.DelegationsTo(e.ctx, holder)
+	ds, err := e.store.DelegationsTo(e.ctx, holder)
 	if err != nil {
 		return nil, false, err
 	}

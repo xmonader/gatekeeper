@@ -27,8 +27,11 @@ var auditV2 string
 //go:embed deny.sql
 var migrationDeny string
 
+//go:embed lookup.sql
+var migrationLookup string
+
 // migrations[i] upgrades the schema from user_version i to i+1.
-var migrations = []string{schemaV1, auditV2, migrationDeny}
+var migrations = []string{schemaV1, auditV2, migrationDeny, migrationLookup}
 
 // Store is safe for concurrent use.
 type Store struct {
@@ -693,4 +696,14 @@ func (s *Store) PruneAudit(ctx context.Context, before time.Time) (int, error) {
 	}
 	n, err := res.RowsAffected()
 	return int(n), err
+}
+
+func (s *Store) AssignmentsByItem(ctx context.Context, item string) ([]gk.Assignment, error) {
+	return collect(ctx, s.db, scanAssignment,
+		"SELECT "+asgCols+" FROM assignments WHERE item = ? ORDER BY created_at, id", item)
+}
+
+func (s *Store) DelegationsByItem(ctx context.Context, item string) ([]gk.Delegation, error) {
+	return collect(ctx, s.db, scanDelegation,
+		"SELECT "+delCols+" FROM delegations WHERE item = ? ORDER BY created_at, id", item)
 }

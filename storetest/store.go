@@ -25,6 +25,7 @@ func Run(t *testing.T, newStore Factory) {
 	t.Run("Manager", func(t *testing.T) { RunManager(t, newStore) })
 	t.Run("Audit", func(t *testing.T) { RunAudit(t, newStore) })
 	t.Run("Deny", func(t *testing.T) { RunDeny(t, newStore) })
+	t.Run("Lookup", func(t *testing.T) { RunLookup(t, newStore) })
 }
 
 var base = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
