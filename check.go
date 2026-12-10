@@ -85,6 +85,9 @@ func (g *Grant) Root() *Grant {
 // It fails closed: any error comes with a Deny decision. An unknown item
 // yields ErrNotFound so typos surface instead of silently denying.
 func (m *Manager) Check(ctx context.Context, req Request) (Decision, error) {
+	if err := m.sync(ctx); err != nil {
+		return Decision{}, err
+	}
 	return m.decide(ctx, req, "")
 }
 
