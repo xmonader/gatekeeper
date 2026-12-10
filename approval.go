@@ -3,19 +3,31 @@ package gatekeeper
 import (
 	"context"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
+	"unicode/utf8"
 )
 
 // ParamsDigest returns the canonical SHA-256 digest of request parameters
 // that binds an approval to one specific action. Map keys are sorted, and
-// nil and empty maps are equal. Params must be JSON-serializable.
+// nil and empty maps are equal.
+//
+// Only values that encode to JSON without loss are accepted: nil, bools,
+// numbers, valid UTF-8 strings, and slices, arrays and string-keyed maps
+// of those. Structs and pointers are rejected because their encoding can
+// hide fields, and invalid UTF-8 is rejected because the encoder would
+// rewrite it; either would let two different actions share one approval.
 func ParamsDigest(params map[string]any) (string, error) {
 	if params == nil {
 		params = map[string]any{}
+	}
+	if err := checkPlain(reflect.ValueOf(params), "params"); err != nil {
+		return "", err
 	}
 	b, err := json.Marshal(params)
 	if err != nil {
@@ -56,6 +68,58 @@ func (m *Manager) RequestApproval(ctx context.Context, req Request) (ApprovalReq
 		return ApprovalRequest{}, err
 	}
 	return r, nil
+}
+
+var (
+	jsonMarshaler = reflect.TypeFor[json.Marshaler]()
+	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+func checkPlain(v reflect.Value, path string) error {
+	if v.IsValid() && v.Kind() != reflect.Interface && (v.Type().Implements(jsonMarshaler) || v.Type().Implements(textMarshaler)) {
+		return fmt.Errorf("%w: %s has custom marshaling type %s", ErrInvalid, path, v.Type())
+	}
+	switch v.Kind() {
+	case reflect.Invalid, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return nil
+	case reflect.String:
+		if !utf8.ValidString(v.String()) {
+			return fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalid, path)
+		}
+		return nil
+	case reflect.Interface:
+		if v.IsNil() {
+			return nil
+		}
+		return checkPlain(v.Elem(), path)
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if err := checkPlain(v.Index(i), fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		if kt := v.Type().Key(); kt.Kind() != reflect.String || kt.Implements(textMarshaler) {
+			return fmt.Errorf("%w: %s has non-string keys", ErrInvalid, path)
+		}
+		it := v.MapRange()
+		for it.Next() {
+			k := it.Key().String()
+			if !utf8.ValidString(k) {
+				return fmt.Errorf("%w: key %q in %s is not valid UTF-8", ErrInvalid, k, path)
+			}
+			if err := checkPlain(it.Value(), path+"."+k); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: %s has unsupported type %s; use plain maps, slices and scalars", ErrInvalid, path, v.Type())
+	}
 }
 
 func (m *Manager) policy(ctx context.Context, permission string) (ApprovalPolicy, error) {

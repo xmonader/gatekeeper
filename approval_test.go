@@ -2,6 +2,7 @@ package gatekeeper
 
 import (
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -27,3 +28,30 @@ func TestParamsDigest(t *testing.T) {
 		t.Fatalf("unserializable params: %v", err)
 	}
 }
+
+func TestParamsDigestRejectsLossyValues(t *testing.T) {
+	type amt struct{ v int }
+	for name, p := range map[string]map[string]any{
+		"invalid utf8 value":  {"account": "acct-\xff"},
+		"invalid utf8 key":    {"acc\xfe": 1},
+		"nested invalid utf8": {"to": []any{map[string]any{"a": "\xff"}}},
+		"struct":              {"amount": amt{100}},
+		"pointer":             {"amount": new(int)},
+		"nan":                 {"x": math.NaN()},
+		"int-keyed map":       {"m": map[int]string{1: "a"}},
+		"custom marshaler":    {"x": lossy(5)},
+	} {
+		if _, err := ParamsDigest(p); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: err = %v, want ErrInvalid", name, err)
+		}
+	}
+	ok := map[string]any{"s": "é", "n": 1, "u": uint8(2), "f": 1.5, "b": true, "nil": nil,
+		"list": []string{"a"}, "arr": [2]int{1, 2}, "m": map[string]int{"k": 1}, "any": []any{1, "x"}}
+	if _, err := ParamsDigest(ok); err != nil {
+		t.Fatalf("plain values rejected: %v", err)
+	}
+}
+
+type lossy int
+
+func (lossy) MarshalJSON() ([]byte, error) { return []byte("0"), nil }
