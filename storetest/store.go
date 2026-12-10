@@ -23,6 +23,7 @@ type Factory func(t *testing.T) gk.Store
 func Run(t *testing.T, newStore Factory) {
 	t.Run("Store", func(t *testing.T) { RunStore(t, newStore) })
 	t.Run("Manager", func(t *testing.T) { RunManager(t, newStore) })
+	t.Run("Deny", func(t *testing.T) { RunDeny(t, newStore) })
 }
 
 var base = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
