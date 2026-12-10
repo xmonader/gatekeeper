@@ -3,6 +3,7 @@ package sqlitestore_test
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -82,5 +83,38 @@ func TestRefusesNewerSchema(t *testing.T) {
 	db.Close()
 	if _, err := sqlitestore.Open(path); err == nil || !strings.Contains(err.Error(), "newer than supported") {
 		t.Fatalf("Open on future schema = %v", err)
+	}
+}
+
+func TestUpgradesV1DatabaseKeepingAssignmentsAsAllows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	schema, err := os.ReadFile("schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const at = "'2026-03-01T12:00:00.000000000Z'"
+	for _, q := range []string{
+		string(schema),
+		"INSERT INTO items (name, type, created_at, updated_at) VALUES ('admin', 1, " + at + ", " + at + ")",
+		"INSERT INTO assignments (id, subject, item, domain, rule, delegable, created_at) VALUES ('old', 'alice', 'admin', '', '', 1, " + at + ")",
+		"PRAGMA user_version = 1",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%.60s: %v", q, err)
+		}
+	}
+	db.Close()
+
+	s := open(t, path)
+	a, err := s.GetAssignment(context.Background(), "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Deny || !a.Delegable {
+		t.Fatalf("upgraded assignment = %+v, want allow and delegable", a)
 	}
 }

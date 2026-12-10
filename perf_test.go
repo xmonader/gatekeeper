@@ -69,9 +69,15 @@ func TestDenyOverDenseDelegationGraphIsLinear(t *testing.T) {
 }
 
 // naiveHolds is a memo-free reference for delegation semantics: holder has
-// p if a matching assignment exists, or a delegation to holder whose
-// delegator (not on the current chain) holds p delegably within depth.
+// p if no deny assignment applies to them and a matching allow assignment
+// exists, or a delegation to holder whose delegator (not on the current
+// chain) holds p delegably within depth.
 func naiveHolds(as map[string][]gk.Assignment, ds map[string][]gk.Delegation, holder string, depth, max int, delegable bool, visiting map[string]bool) bool {
+	for _, a := range as[holder] {
+		if a.Deny {
+			return false
+		}
+	}
 	for _, a := range as[holder] {
 		if !delegable || a.Delegable {
 			return true
@@ -108,6 +114,13 @@ func TestDelegationMemoMatchesNaiveReference(t *testing.T) {
 		for i := 0; i < n; i++ {
 			if rng.IntN(4) == 0 {
 				a := gk.Assignment{ID: fmt.Sprint("a", id), Subject: subj(i), Item: "p", Delegable: rng.IntN(2) == 0}
+				id++
+				st.CreateAssignment(ctx, a)
+				as[a.Subject] = append(as[a.Subject], a)
+			}
+			// Denies, including pre-emptive ones on subjects with no allow.
+			if rng.IntN(5) == 0 {
+				a := gk.Assignment{ID: fmt.Sprint("a", id), Subject: subj(i), Item: "p", Deny: true}
 				id++
 				st.CreateAssignment(ctx, a)
 				as[a.Subject] = append(as[a.Subject], a)

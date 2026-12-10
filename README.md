@@ -80,6 +80,21 @@ m.Delegate(ctx, gatekeeper.Delegation{
 - `WithMaxDelegationDepth(n)` (default 3) bounds hops. A value of 0 disables delegation.
 - Delegation rows survive when the delegator loses access. If the delegator regains a delegable grant while the delegation's window is still open, the delegation works again. Call `RevokeDelegation` when that isn't wanted.
 
+## Explicit denies
+
+Set `Deny: true` on an assignment to say "this subject must not hold this item", for example to suspend a contractor in one tenant, or to carve `billing:refund` out of a broad `finance` role for one person.
+
+```go
+m.Assign(ctx, gatekeeper.Assignment{Subject: "bob", Item: "billing:refund", Deny: true})
+```
+
+- A deny beats every allow: direct assignments, delegations and approval policies. If any applicable deny exists, `Check` returns `Deny`. A deny never grants anything, and you may create one for a subject with no allow.
+- A deny on item D applies to a check of target T when T is D or a descendant of D, the deny's domain covers the request domain (the global domain covers all), its window is open, and its rule (if any) passes. Item rules on the path from D to T are ignored for denies (they gate allows only), so a deny on D covers everything D can ever contain. The deny assignment's own rule still applies. A deny rule that errors, panics or is unregistered applies anyway: it fails closed.
+- Denies are checked for every holder in a delegation chain. A delegator denied the item stops passing it on, a denied delegate gets nothing, and a denied delegator cannot create new delegations of it.
+- An approver denied the approver permission is not eligible and their earlier votes stop counting. A requester denied the protected permission cannot request or consume.
+- Deny assignments cannot be `Delegable` (`ErrInvalid`). Remove one with `Revoke`.
+- SQLite databases upgrade automatically (new `deny` column, existing rows stay allows). Rolling upgrades: an older binary reading a newer database refuses it, so upgrade every process before creating denies.
+
 ## Multi-party approval
 
 ```go
@@ -159,4 +174,4 @@ make lint    # go vet + staticcheck
 ## Roadmap
 
 - WSO2 Identity Server: push users and role assignments out of gatekeeper (gatekeeper stays the source of truth), and optionally import from WSO2. All `List*` store methods exist for full reconciliation.
-- Decision caching, HTTP middleware, deny rules, broader separation-of-duty constraints.
+- Decision caching, HTTP middleware, broader separation-of-duty constraints.

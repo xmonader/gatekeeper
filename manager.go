@@ -199,6 +199,9 @@ func (m *Manager) Assign(ctx context.Context, a Assignment) (Assignment, error) 
 	if err := m.requireRule(a.Rule); err != nil {
 		return Assignment{}, err
 	}
+	if a.Deny && a.Delegable {
+		return Assignment{}, fmt.Errorf("%w: a deny assignment cannot be delegable", ErrInvalid)
+	}
 	if a.ID == "" {
 		a.ID = newID()
 	} else if err := validateName("assignment id", a.ID); err != nil {
@@ -211,7 +214,7 @@ func (m *Manager) Assign(ctx context.Context, a Assignment) (Assignment, error) 
 	return a, nil
 }
 
-// Revoke deletes an assignment.
+// Revoke deletes an assignment, allow or deny.
 func (m *Manager) Revoke(ctx context.Context, assignmentID string) error {
 	return m.store.DeleteAssignment(m.auditCtx(ctx), assignmentID)
 }
