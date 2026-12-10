@@ -106,7 +106,12 @@ Guarantees:
 - **One vote per root grantor:** votes from a delegator and their delegates count once.
 - `GetApproval` returns the votes and the current valid tally for UIs.
 
-Rules on the approver permission are evaluated without request parameters, because the request stores only the digest.
+Constraints:
+
+- Params of an approval-protected request must be plain values: nil, bools, numbers, valid UTF-8 strings, and slices, arrays and string-keyed maps of those. Structs, pointers, custom marshalers and invalid UTF-8 are rejected with `ErrInvalid`, because each can make two different actions produce the same digest. Convert, for example, `time.Time` to a string first.
+- An approval-protected permission must be a leaf in the hierarchy. Otherwise holding it would grant its children without approval.
+- Deleting a permission deletes its approval requests and votes.
+- Rules on the approver permission are evaluated without request parameters, because the request stores only the digest.
 
 ## Backends
 
