@@ -182,7 +182,7 @@ func (m *Manager) eligibleApprover(ctx context.Context, r ApprovalRequest, p App
 		return nil, err
 	}
 	if dec.Effect != Allow {
-		viaRequester, err := m.Check(ctx, req)
+		viaRequester, err := m.decide(ctx, req, "")
 		if err != nil {
 			return nil, err
 		}
@@ -206,6 +206,9 @@ func isIneligible(err error) bool {
 // requester, directly or through a delegation the requester made. With a
 // veto policy, a rejection closes the request immediately.
 func (m *Manager) Vote(ctx context.Context, requestID, approver string, approve bool, comment string) (ApprovalRequest, error) {
+	if err := m.sync(ctx); err != nil {
+		return ApprovalRequest{}, err
+	}
 	if err := validateName("approver", approver); err != nil {
 		return ApprovalRequest{}, err
 	}
@@ -272,6 +275,9 @@ func (m *Manager) tally(ctx context.Context, r ApprovalRequest, p ApprovalPolicy
 
 // GetApproval returns a request with its votes and current tally.
 func (m *Manager) GetApproval(ctx context.Context, requestID string) (ApprovalState, error) {
+	if err := m.sync(ctx); err != nil {
+		return ApprovalState{}, err
+	}
 	r, err := m.store.GetApprovalRequest(ctx, requestID)
 	if err != nil {
 		return ApprovalState{}, err

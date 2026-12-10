@@ -76,6 +76,15 @@ func (m *Manager) PruneAudit(ctx context.Context, before time.Time) (int, error)
 	return m.store.PruneAudit(ctx, before)
 }
 
+// sync lets a caching store refresh itself before an operation reads
+// through it. It is a no-op for stores that do not implement Syncer.
+func (m *Manager) sync(ctx context.Context) error {
+	if s, ok := m.store.(Syncer); ok {
+		return s.Sync(ctx)
+	}
+	return nil
+}
+
 func newID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -121,6 +130,9 @@ func (m *Manager) UpdateItem(ctx context.Context, it Item) (Item, error) {
 	if err := m.validateItem(it); err != nil {
 		return Item{}, err
 	}
+	if err := m.sync(ctx); err != nil {
+		return Item{}, err
+	}
 	cur, err := m.store.GetItem(ctx, it.Name)
 	if err != nil {
 		return Item{}, err
@@ -158,6 +170,9 @@ func (m *Manager) RemoveItem(ctx context.Context, name string) error {
 // UpdateItem adding an approval policy to parent can race with it.
 // Serialize hierarchy administration if that matters to you.
 func (m *Manager) AddChild(ctx context.Context, parent, child string) error {
+	if err := m.sync(ctx); err != nil {
+		return err
+	}
 	p, err := m.store.GetItem(ctx, parent)
 	if err != nil {
 		return err

@@ -52,6 +52,9 @@ func (m *Manager) Delegate(ctx context.Context, d Delegation) (Delegation, error
 	if m.maxDepth == 0 {
 		return Delegation{}, fmt.Errorf("%w: delegation is disabled", ErrNotDelegable)
 	}
+	if err := m.sync(ctx); err != nil {
+		return Delegation{}, err
+	}
 	if d.ID == "" {
 		d.ID = newID()
 	} else if err := validateName("delegation id", d.ID); err != nil {
