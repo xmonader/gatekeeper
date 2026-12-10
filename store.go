@@ -8,8 +8,8 @@ import (
 // Store persists gatekeeper state. Implementations must be safe for
 // concurrent use and must return copies, never shared mutable state.
 // List methods return results in a deterministic order: items, children
-// and parents by name; assignments, delegations and votes by creation time
-// then ID.
+// and parents by name; assignments and delegations by CreatedAt then ID;
+// votes by At then Approver.
 //
 // Stores enforce structural integrity (existence, uniqueness, acyclicity,
 // cascades). Business rules such as item-type compatibility live in Manager.
