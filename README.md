@@ -144,6 +144,7 @@ m := gatekeeper.New(store)
 - `MaxStaleness(d)`: the revision is probed at most once per `d`, so a revoke made by ANOTHER process can take up to `d` to take effect. Writes through the same cache invalidate it at once. Choose `d` as the revocation latency you can accept.
 - `MaxEntries(n)` (default 100000) bounds memory; on overflow the whole cache is dropped.
 - Approval requests, votes, audit and `List*` calls are never cached, errors are never cached, and returned values are copies. A failed revision probe fails the check closed.
+- If you wrap the cache in your own `Store` decorator, forward `Sync` (implement `gatekeeper.Syncer`). `Manager` finds it by type assertion, and a wrapper that hides it silently disables cross-process invalidation.
 - Pass the cache, not the raw store, to every `Manager` in the process. Writes that bypass it (another process, or the inner store directly) are seen only through the revision probe.
 
 ## Backends

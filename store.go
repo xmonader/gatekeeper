@@ -9,6 +9,7 @@ import (
 // calls Sync once at the start of every operation that evaluates access
 // (Check, Delegate, approval requests, votes and consumption), so a caching
 // store can notice writes made through other processes before it answers.
+// Decorators around such a store must forward Sync, or it is never called.
 // A Sync error aborts the operation, which fails closed.
 type Syncer interface {
 	Sync(ctx context.Context) error
