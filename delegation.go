@@ -64,7 +64,7 @@ func (m *Manager) Delegate(ctx context.Context, d Delegation) (Delegation, error
 		return Delegation{}, err
 	}
 	// Depth 1: the delegator sits one hop above the delegate.
-	g, err := e.holds(d.Delegator, d.Item, 1, true)
+	g, err := e.holds(d.Delegator, 1, true)
 	if err != nil {
 		return Delegation{}, err
 	}

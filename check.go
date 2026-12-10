@@ -100,7 +100,7 @@ func (m *Manager) decide(ctx context.Context, req Request, exclude string) (Deci
 	if err != nil {
 		return Decision{}, err
 	}
-	g, err := e.holds(req.Subject, req.Item, 0, false)
+	g, err := e.holds(req.Subject, 0, false)
 	if err != nil || g == nil {
 		return Decision{}, err
 	}
@@ -127,12 +127,15 @@ type evaluator struct {
 	structural bool
 	// exclude, if set, is a subject no delegation chain may pass through.
 	exclude string
+	memoPos map[memoKey]memoGrant
+	memoNeg map[memoKey]int
 }
 
 func (m *Manager) newEvaluator(ctx context.Context, req Request) *evaluator {
 	return &evaluator{
 		m: m, ctx: ctx, now: m.clock(), req: req,
 		items: map[string]Item{}, parents: map[string][]string{}, visiting: map[string]bool{},
+		memoPos: map[memoKey]memoGrant{}, memoNeg: map[memoKey]int{},
 	}
 }
 
@@ -223,18 +226,67 @@ func (e *evaluator) ancestors(holder, target string) (map[string][]string, error
 	return paths, nil
 }
 
-// holds finds a grant giving holder the target item in the request's
+// holds finds a grant giving holder the requested item in the request's
 // domain at evaluation time. depth counts delegation hops from the
 // requesting subject. delegableOnly restricts it to grants the holder may
 // pass on. Direct assignments are preferred over delegations.
-func (e *evaluator) holds(holder, target string, depth int, delegableOnly bool) (*Grant, error) {
-	anc, err := e.ancestors(holder, target)
+//
+// Results are memoized per (holder, delegableOnly) for the evaluation, so a
+// check visits each subject a bounded number of times instead of once per
+// path. A grant found at depth d is reused at any depth <= d (more hop
+// budget left). A denial proven at depth d is reused at any depth >= d.
+// Denials where the cycle guard cut a branch are not cached. This is
+// conservative: every node except the requesting subject succeeds as soon
+// as any child does, and the requesting subject stays on the chain for the
+// whole evaluation, so such denials would be safe to reuse. The guard
+// keeps the cache correct even if that invariant changes.
+func (e *evaluator) holds(holder string, depth int, delegableOnly bool) (*Grant, error) {
+	g, _, err := e.holdsMemo(holder, depth, delegableOnly)
+	return g, err
+}
+
+type memoKey struct {
+	holder    string
+	delegable bool
+}
+
+type memoGrant struct {
+	g     *Grant
+	depth int
+}
+
+func (e *evaluator) holdsMemo(holder string, depth int, delegableOnly bool) (*Grant, bool, error) {
+	k := memoKey{holder, delegableOnly}
+	if p, ok := e.memoPos[k]; ok && depth <= p.depth {
+		return p.g, false, nil
+	}
+	if d, ok := e.memoNeg[k]; ok && depth >= d {
+		return nil, false, nil
+	}
+	g, cut, err := e.holdsUncached(holder, depth, delegableOnly)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if g != nil {
+		if p, ok := e.memoPos[k]; !ok || depth > p.depth {
+			e.memoPos[k] = memoGrant{g, depth}
+		}
+	} else if !cut {
+		if d, ok := e.memoNeg[k]; !ok || depth < d {
+			e.memoNeg[k] = depth
+		}
+	}
+	return g, cut, nil
+}
+
+func (e *evaluator) holdsUncached(holder string, depth int, delegableOnly bool) (*Grant, bool, error) {
+	anc, err := e.ancestors(holder, e.req.Item)
+	if err != nil {
+		return nil, false, err
 	}
 	as, err := e.m.store.AssignmentsBySubject(e.ctx, holder)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for i := range as {
 		a := as[i]
@@ -247,45 +299,53 @@ func (e *evaluator) holds(holder, target string, depth int, delegableOnly bool) 
 		}
 		ok, err := e.passes(a.Rule, e.ruleContext(holder, a.Item, &a))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !ok {
 			continue
 		}
-		return &Grant{Holder: holder, Path: path, Assignment: &a}, nil
+		return &Grant{Holder: holder, Path: path, Assignment: &a}, false, nil
 	}
 	if depth >= e.m.maxDepth {
-		return nil, nil
+		return nil, false, nil
 	}
-	return e.holdsViaDelegation(holder, target, depth, delegableOnly, anc)
+	return e.holdsViaDelegation(holder, depth, delegableOnly, anc)
 }
 
-func (e *evaluator) holdsViaDelegation(holder, target string, depth int, delegableOnly bool, anc map[string][]string) (*Grant, error) {
+// holdsViaDelegation reports a grant through a delegation to holder, and
+// whether any branch was skipped by the cycle guard.
+func (e *evaluator) holdsViaDelegation(holder string, depth int, delegableOnly bool, anc map[string][]string) (*Grant, bool, error) {
 	ds, err := e.m.store.DelegationsTo(e.ctx, holder)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	e.visiting[holder] = true
 	defer delete(e.visiting, holder)
+	cut := false
 	for i := range ds {
 		d := ds[i]
 		path, ok := anc[d.Item]
 		if !ok || !domainCovers(d.Domain, e.req.Domain) || !d.Window.Contains(e.now) {
 			continue
 		}
-		if (delegableOnly && !d.Redelegable) || e.visiting[d.Delegator] || d.Delegator == e.exclude {
+		if (delegableOnly && !d.Redelegable) || d.Delegator == e.exclude {
 			continue
 		}
-		// The delegator must still hold the target itself, delegably. This
-		// makes the delegate's access the live intersection of what was
-		// delegated and what the delegator has.
-		via, err := e.holds(d.Delegator, target, depth+1, true)
+		if e.visiting[d.Delegator] {
+			cut = true
+			continue
+		}
+		// The delegator must still hold the requested item itself,
+		// delegably. This makes the delegate's access the live
+		// intersection of what was delegated and what the delegator has.
+		via, subCut, err := e.holdsMemo(d.Delegator, depth+1, true)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if via != nil {
-			return &Grant{Holder: holder, Path: path, Delegation: &d, Via: via}, nil
+			return &Grant{Holder: holder, Path: path, Delegation: &d, Via: via}, false, nil
 		}
+		cut = cut || subCut
 	}
-	return nil, nil
+	return nil, cut, nil
 }
