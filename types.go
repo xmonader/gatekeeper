@@ -86,7 +86,7 @@ func storableTime(t time.Time) bool {
 }
 
 // Assignment grants an item to a subject in a domain, optionally limited in
-// time and guarded by a rule.
+// time and guarded by a rule. With Deny set it withholds instead.
 type Assignment struct {
 	ID      string
 	Subject string
@@ -97,6 +97,13 @@ type Assignment struct {
 	// Delegable allows the subject to delegate this grant (or any item it
 	// contains) to someone else.
 	Delegable bool
+	// Deny turns the assignment into an explicit denial: the subject must
+	// not hold Item, or anything under it, in Domain while the window is
+	// open and the rule (if any) passes. A deny beats every allow, direct,
+	// delegated or approval-gated, and never grants anything itself. A deny
+	// whose rule errors or is unregistered applies (fail closed). Deny
+	// assignments cannot be Delegable.
+	Deny      bool
 	CreatedAt time.Time
 }
 

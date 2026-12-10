@@ -275,8 +275,15 @@ func (e *evaluator) holdsUncached(holder string, depth int, delegableOnly bool) 
 	if err != nil {
 		return nil, false, err
 	}
+	denied, err := e.denied(holder, as, anc)
+	if err != nil || denied {
+		return nil, false, err
+	}
 	for i := range as {
 		a := as[i]
+		if a.Deny {
+			continue
+		}
 		path, ok := anc[a.Item]
 		if !ok || !domainCovers(a.Domain, e.req.Domain) || !a.Window.Contains(e.now) {
 			continue
@@ -301,6 +308,35 @@ func (e *evaluator) holdsUncached(holder string, depth int, delegableOnly bool) 
 
 // holdsViaDelegation reports a grant through a delegation to holder, and
 // whether any branch was skipped by the cycle guard.
+// denied reports whether any deny assignment of holder applies to the
+// requested item: the deny item reaches the target through the ancestor
+// map (so item rules on the path apply), its domain covers the request, its
+// window is open and its rule passes. A deny rule that errors, panics or is
+// unregistered counts as passing, so the deny applies. The result depends
+// only on holder, not on delegation depth, so callers may cache a negative.
+func (e *evaluator) denied(holder string, as []Assignment, anc map[string][]string) (bool, error) {
+	for i := range as {
+		a := as[i]
+		if !a.Deny {
+			continue
+		}
+		if _, ok := anc[a.Item]; !ok || !domainCovers(a.Domain, e.req.Domain) || !a.Window.Contains(e.now) {
+			continue
+		}
+		ok, err := e.passes(a.Rule, e.ruleContext(holder, a.Item, &a))
+		if err != nil {
+			if cerr := e.ctx.Err(); cerr != nil {
+				return false, cerr
+			}
+			return true, nil
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (e *evaluator) holdsViaDelegation(holder string, depth int, delegableOnly bool, anc map[string][]string) (*Grant, bool, error) {
 	ds, err := e.m.store.DelegationsTo(e.ctx, holder)
 	if err != nil {
