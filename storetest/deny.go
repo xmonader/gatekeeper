@@ -141,18 +141,27 @@ func RunDeny(t *testing.T, newStore Factory) {
 		}
 	})
 
-	t.Run("DenyRespectsItemRulesOnPath", func(t *testing.T) {
+	t.Run("DenyIgnoresItemRulesOnPath", func(t *testing.T) {
 		e := newEnv(t, newStore)
 		e.blog()
+		e.role("other")
+		e.child("other", "posts:read")
 		must(t, e.m.RegisterRule("never", func(context.Context, gk.RuleContext) (bool, error) { return false, nil }))
 		_, err := e.m.UpdateItem(e.ctx, gk.Item{Name: "posts:update", Type: gk.PermissionType, Rule: "never"})
 		must(t, err)
-		e.assign(gk.Assignment{Subject: "alice", Item: "posts:read"})
-		e.deny(gk.Assignment{Subject: "alice", Item: "editor"})
-		// editor reaches posts:read only through posts:update, whose rule
-		// fails, so the deny does not reach it (nor would an allow there).
+		// The only route from editor to posts:read crosses a failing item
+		// rule, and "other" offers an alternate allow path.
+		e.assign(gk.Assignment{Subject: "alice", Item: "other"})
 		e.expect(gk.Allow, "alice", "posts:read", "")
+		e.deny(gk.Assignment{Subject: "alice", Item: "editor"})
+		e.expect(gk.Deny, "alice", "posts:read", "")
 		e.expect(gk.Deny, "alice", "editor", "")
+		e.expect(gk.Allow, "alice", "other", "")
+
+		// A failing rule on the denied item itself does not hide the deny.
+		_, err = e.m.UpdateItem(e.ctx, gk.Item{Name: "editor", Type: gk.RoleType, Rule: "never"})
+		must(t, err)
+		e.expect(gk.Deny, "alice", "posts:read", "")
 	})
 
 	t.Run("DenyNotDelegable", func(t *testing.T) {

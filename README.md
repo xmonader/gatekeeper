@@ -89,7 +89,7 @@ m.Assign(ctx, gatekeeper.Assignment{Subject: "bob", Item: "billing:refund", Deny
 ```
 
 - A deny beats every allow: direct assignments, delegations and approval policies. If any applicable deny exists, `Check` returns `Deny`. A deny never grants anything, and you may create one for a subject with no allow.
-- A deny on item D applies to a check of target T when T is D or a descendant of D, the deny's domain covers the request domain (the global domain covers all), its window is open, and its rule (if any) passes. Item rules on the path from D to T apply as they do for allows. A deny rule that errors, panics or is unregistered applies anyway: it fails closed.
+- A deny on item D applies to a check of target T when T is D or a descendant of D, the deny's domain covers the request domain (the global domain covers all), its window is open, and its rule (if any) passes. Item rules on the path from D to T are ignored for denies (they gate allows only), so a deny on D covers everything D can ever contain. The deny assignment's own rule still applies. A deny rule that errors, panics or is unregistered applies anyway: it fails closed.
 - Denies are checked for every holder in a delegation chain. A delegator denied the item stops passing it on, a denied delegate gets nothing, and a denied delegator cannot create new delegations of it.
 - An approver denied the approver permission is not eligible and their earlier votes stop counting. A requester denied the protected permission cannot request or consume.
 - Deny assignments cannot be `Delegable` (`ErrInvalid`). Remove one with `Revoke`.
