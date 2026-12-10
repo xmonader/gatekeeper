@@ -32,7 +32,8 @@ var migrations = []string{schemaV1}
 // independent gatekeeper databases never contend. The keys are arbitrary
 // constants.
 const (
-	lockMigrate int64 = 0x676b0001
+	lockMigrate  int64 = 0x676b0001
+	lockAddChild int64 = 0x676b0002
 )
 
 // Store is safe for concurrent use.
@@ -40,6 +41,8 @@ type Store struct {
 	db    *sql.DB
 	owned bool // Close closes db only when Open created it
 }
+
+var _ gk.Store = (*Store)(nil)
 
 // Open connects to the database named by dsn (a URL or key=value string
 // understood by pgx), applies pending migrations and returns the store.

@@ -35,7 +35,7 @@ CREATE TABLE assignments (
 	created_at TEXT COLLATE "C"
 );
 CREATE INDEX assignments_subject ON assignments(subject);
-CREATE INDEX assignments_item_order ON assignments(item, created_at, id);
+CREATE INDEX assignments_item_order ON assignments(item, created_at NULLS FIRST, id);
 
 CREATE TABLE delegations (
 	id          TEXT COLLATE "C" PRIMARY KEY,
@@ -50,7 +50,7 @@ CREATE TABLE delegations (
 );
 CREATE INDEX delegations_delegate ON delegations(delegate);
 CREATE INDEX delegations_delegator ON delegations(delegator);
-CREATE INDEX delegations_item_order ON delegations(item, created_at, id);
+CREATE INDEX delegations_item_order ON delegations(item, created_at NULLS FIRST, id);
 
 CREATE TABLE approval_requests (
 	id            TEXT COLLATE "C" PRIMARY KEY,
