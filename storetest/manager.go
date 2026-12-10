@@ -357,4 +357,206 @@ func RunManager(t *testing.T, newStore Factory) {
 		_, err = m2.Check(context.Background(), gk.Request{Subject: "alice", Item: "p"})
 		wantErr(t, err, gk.ErrUnknownRule)
 	})
+
+	t.Run("DelegationValidation", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor", Domain: "acme", Delegable: true})
+		for _, d := range []gk.Delegation{
+			{Delegator: "alice", Delegate: "alice", Item: "editor", Domain: "acme"},
+			{Delegator: "", Delegate: "bob", Item: "editor", Domain: "acme"},
+			{Delegator: "alice", Delegate: "", Item: "editor", Domain: "acme"},
+			{Delegator: "alice", Delegate: "bob", Item: "editor", Domain: "acme", Window: gk.Window{NotBefore: ts(9), NotAfter: ts(1)}},
+		} {
+			_, err := e.m.Delegate(e.ctx, d)
+			wantErr(t, err, gk.ErrInvalid)
+		}
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "nope", Domain: "acme"})
+		wantErr(t, err, gk.ErrNotFound)
+		// Holds editor only in acme, so cannot delegate it globally or elsewhere.
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "editor"})
+		wantErr(t, err, gk.ErrNotDelegable)
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "editor", Domain: "globex"})
+		wantErr(t, err, gk.ErrNotDelegable)
+		// Cannot delegate more than you hold.
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "admin", Domain: "acme"})
+		wantErr(t, err, gk.ErrNotDelegable)
+		d, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "editor", Domain: "acme"})
+		must(t, err)
+		if len(d.ID) != 32 || !d.CreatedAt.Equal(base) {
+			t.Fatalf("Delegate = %+v", d)
+		}
+	})
+
+	t.Run("NonDelegableAssignment", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor", Domain: "acme"})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "consultant", Item: "editor", Domain: "acme"})
+		wantErr(t, err, gk.ErrNotDelegable)
+	})
+
+	t.Run("DelegationToConsultant", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		asg := e.assign(gk.Assignment{Subject: "alice", Item: "editor", Domain: "acme", Delegable: true})
+		del, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "consultant", Item: "editor", Domain: "acme"})
+		must(t, err)
+
+		d := e.expect(gk.Allow, "consultant", "posts:read", "acme")
+		g := d.Grant
+		if g.Holder != "consultant" || g.Delegation == nil || g.Delegation.ID != del.ID || g.Assignment != nil {
+			t.Fatalf("delegate grant = %+v", g)
+		}
+		if !reflect.DeepEqual(g.Path, []string{"editor", "posts:update", "posts:read"}) {
+			t.Fatalf("delegate path = %v", g.Path)
+		}
+		root := g.Root()
+		if root.Holder != "alice" || root.Assignment == nil || root.Assignment.ID != asg.ID || g.Via != root {
+			t.Fatalf("root grant = %+v", root)
+		}
+		e.expect(gk.Deny, "consultant", "posts:read", "globex")
+		e.expect(gk.Deny, "consultant", "users:manage", "acme")
+
+		// Revoking the company's grant to alice cuts the consultant off at once.
+		must(t, e.m.Revoke(e.ctx, asg.ID))
+		e.expect(gk.Deny, "consultant", "posts:read", "acme")
+	})
+
+	t.Run("RevokeDelegation", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor", Delegable: true})
+		del, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "editor"})
+		must(t, err)
+		e.expect(gk.Allow, "bob", "posts:read", "acme")
+		must(t, e.m.RevokeDelegation(e.ctx, del.ID))
+		e.expect(gk.Deny, "bob", "posts:read", "acme")
+		wantErr(t, e.m.RevokeDelegation(e.ctx, del.ID), gk.ErrNotFound)
+	})
+
+	t.Run("DelegationTimeIsIntersection", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor", Delegable: true, Window: gk.Window{NotAfter: ts(60)}})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "consultant", Item: "editor",
+			Window: gk.Window{NotBefore: ts(10), NotAfter: ts(120)}})
+		must(t, err)
+		e.expect(gk.Deny, "consultant", "posts:read", "")
+		e.clock.Set(ts(10))
+		e.expect(gk.Allow, "consultant", "posts:read", "")
+		e.clock.Set(ts(60))
+		e.expect(gk.Deny, "consultant", "posts:read", "") // alice's grant ended first
+	})
+
+	t.Run("PartialDelegation", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "alice", Item: "admin", Delegable: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "auditor", Item: "posts:read"})
+		must(t, err)
+		e.expect(gk.Allow, "auditor", "posts:read", "")
+		e.expect(gk.Deny, "auditor", "posts:update", "")
+	})
+
+	t.Run("DelegationShrinksWithDelegator", func(t *testing.T) {
+		// alice delegates editor; later the company narrows alice's role.
+		e := newEnv(t, newStore)
+		e.blog()
+		e.role("writer")
+		e.child("writer", "posts:read")
+		asg := e.assign(gk.Assignment{Subject: "alice", Item: "editor", Delegable: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "editor"})
+		must(t, err)
+		e.expect(gk.Allow, "bob", "posts:update", "")
+		must(t, e.m.Revoke(e.ctx, asg.ID))
+		e.assign(gk.Assignment{Subject: "alice", Item: "writer", Delegable: true})
+		e.expect(gk.Allow, "bob", "posts:read", "")  // still delegated and still held
+		e.expect(gk.Deny, "bob", "posts:update", "") // no longer held by alice
+	})
+
+	t.Run("Redelegation", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "company-admin", Item: "editor", Delegable: true})
+		first, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "company-admin", Delegate: "agency", Item: "editor"})
+		must(t, err)
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "agency", Delegate: "freelancer", Item: "editor"})
+		wantErr(t, err, gk.ErrNotDelegable)
+
+		must(t, e.m.RevokeDelegation(e.ctx, first.ID))
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "company-admin", Delegate: "agency", Item: "editor", Redelegable: true})
+		must(t, err)
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "agency", Delegate: "freelancer", Item: "posts:read"})
+		must(t, err)
+		d := e.expect(gk.Allow, "freelancer", "posts:read", "")
+		chain := []string{}
+		for g := d.Grant; g != nil; g = g.Via {
+			chain = append(chain, g.Holder)
+		}
+		if !reflect.DeepEqual(chain, []string{"freelancer", "agency", "company-admin"}) {
+			t.Fatalf("chain = %v", chain)
+		}
+		e.expect(gk.Deny, "freelancer", "posts:update", "")
+	})
+
+	t.Run("MaxDelegationDepth", func(t *testing.T) {
+		e := newEnv(t, newStore, gk.WithMaxDelegationDepth(1))
+		e.blog()
+		e.assign(gk.Assignment{Subject: "a", Item: "editor", Delegable: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "a", Delegate: "b", Item: "editor", Redelegable: true})
+		must(t, err)
+		e.expect(gk.Allow, "b", "posts:read", "")
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "b", Delegate: "c", Item: "editor"})
+		wantErr(t, err, gk.ErrNotDelegable)
+
+		// A chain stored under a looser limit is still cut at check time.
+		loose := gk.New(e.m.Store(), gk.WithClock(e.clock.Now), gk.WithMaxDelegationDepth(3))
+		_, err = loose.Delegate(e.ctx, gk.Delegation{Delegator: "b", Delegate: "c", Item: "editor"})
+		must(t, err)
+		e.expect(gk.Deny, "c", "posts:read", "")
+		if d, _ := loose.Check(e.ctx, gk.Request{Subject: "c", Item: "posts:read"}); !d.Allowed() {
+			t.Fatal("depth-3 manager must allow the two-hop chain")
+		}
+
+		off := gk.New(e.m.Store(), gk.WithMaxDelegationDepth(0))
+		if d, _ := off.Check(e.ctx, gk.Request{Subject: "b", Item: "posts:read"}); d.Allowed() {
+			t.Fatal("depth 0 must disable delegation")
+		}
+		_, err = off.Delegate(e.ctx, gk.Delegation{Delegator: "a", Delegate: "z", Item: "editor"})
+		wantErr(t, err, gk.ErrNotDelegable)
+	})
+
+	t.Run("DelegationCycle", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		asg := e.assign(gk.Assignment{Subject: "alice", Item: "editor", Delegable: true})
+		_, err := e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "editor", Redelegable: true})
+		must(t, err)
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "bob", Delegate: "alice", Item: "editor", Redelegable: true})
+		must(t, err)
+		must(t, e.m.Revoke(e.ctx, asg.ID))
+		// Without the root assignment the loop must not keep itself alive.
+		e.expect(gk.Deny, "alice", "posts:read", "")
+		e.expect(gk.Deny, "bob", "posts:read", "")
+	})
+
+	t.Run("DelegationRulesEnforcedAtCheck", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		must(t, e.m.RegisterRule("is-author", func(_ context.Context, rc gk.RuleContext) (bool, error) {
+			return rc.Params["author"] == rc.Actor, nil
+		}))
+		_, err := e.m.CreateItem(e.ctx, gk.Item{Name: "posts:update-own", Type: gk.PermissionType, Rule: "is-author"})
+		must(t, err)
+		e.assign(gk.Assignment{Subject: "alice", Item: "posts:update-own", Delegable: true})
+		_, err = e.m.Delegate(e.ctx, gk.Delegation{Delegator: "alice", Delegate: "bob", Item: "posts:update-own"})
+		must(t, err) // rules are not evaluated when creating the delegation
+		if !e.decide("bob", "posts:update-own", "", map[string]any{"author": "bob"}).Allowed() {
+			t.Fatal("rule sees the actor (bob) and must allow bob's own post")
+		}
+		if e.decide("bob", "posts:update-own", "", map[string]any{"author": "alice"}).Allowed() {
+			t.Fatal("rule must deny a post bob did not write")
+		}
+	})
 }

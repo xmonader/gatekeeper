@@ -92,7 +92,7 @@ func (m *Manager) Check(ctx context.Context, req Request) (Decision, error) {
 	if _, err := e.item(req.Item); err != nil {
 		return Decision{}, err
 	}
-	g, err := e.holds(req.Subject, req.Item, false)
+	g, err := e.holds(req.Subject, req.Item, 0, false)
 	if err != nil || g == nil {
 		return Decision{}, err
 	}
@@ -108,12 +108,18 @@ type evaluator struct {
 	req     Request
 	items   map[string]Item
 	parents map[string][]string
+	// visiting holds subjects on the current delegation chain, to stop
+	// delegation cycles.
+	visiting map[string]bool
+	// structural skips rules: it answers "could this subject hold the
+	// item" without request parameters.
+	structural bool
 }
 
 func (m *Manager) newEvaluator(ctx context.Context, req Request) *evaluator {
 	return &evaluator{
 		m: m, ctx: ctx, now: m.clock(), req: req,
-		items: map[string]Item{}, parents: map[string][]string{},
+		items: map[string]Item{}, parents: map[string][]string{}, visiting: map[string]bool{},
 	}
 }
 
@@ -147,7 +153,7 @@ func (e *evaluator) ruleContext(holder, item string, a *Assignment) RuleContext 
 }
 
 func (e *evaluator) passes(ruleName string, rc RuleContext) (bool, error) {
-	if ruleName == "" {
+	if ruleName == "" || e.structural {
 		return true, nil
 	}
 	fn, err := e.m.rule(ruleName)
@@ -205,9 +211,10 @@ func (e *evaluator) ancestors(holder, target string) (map[string][]string, error
 }
 
 // holds finds a grant giving holder the target item in the request's
-// domain at evaluation time. delegableOnly restricts it to grants the
-// holder may pass on.
-func (e *evaluator) holds(holder, target string, delegableOnly bool) (*Grant, error) {
+// domain at evaluation time. depth counts delegation hops from the
+// requesting subject. delegableOnly restricts it to grants the holder may
+// pass on. Direct assignments are preferred over delegations.
+func (e *evaluator) holds(holder, target string, depth int, delegableOnly bool) (*Grant, error) {
 	anc, err := e.ancestors(holder, target)
 	if err != nil {
 		return nil, err
@@ -233,6 +240,39 @@ func (e *evaluator) holds(holder, target string, delegableOnly bool) (*Grant, er
 			continue
 		}
 		return &Grant{Holder: holder, Path: path, Assignment: &a}, nil
+	}
+	if depth >= e.m.maxDepth {
+		return nil, nil
+	}
+	return e.holdsViaDelegation(holder, target, depth, delegableOnly, anc)
+}
+
+func (e *evaluator) holdsViaDelegation(holder, target string, depth int, delegableOnly bool, anc map[string][]string) (*Grant, error) {
+	ds, err := e.m.store.DelegationsTo(e.ctx, holder)
+	if err != nil {
+		return nil, err
+	}
+	e.visiting[holder] = true
+	defer delete(e.visiting, holder)
+	for i := range ds {
+		d := ds[i]
+		path, ok := anc[d.Item]
+		if !ok || !domainCovers(d.Domain, e.req.Domain) || !d.Window.Contains(e.now) {
+			continue
+		}
+		if (delegableOnly && !d.Redelegable) || e.visiting[d.Delegator] {
+			continue
+		}
+		// The delegator must still hold the target itself, delegably. This
+		// makes the delegate's access the live intersection of what was
+		// delegated and what the delegator has.
+		via, err := e.holds(d.Delegator, target, depth+1, true)
+		if err != nil {
+			return nil, err
+		}
+		if via != nil {
+			return &Grant{Holder: holder, Path: path, Delegation: &d, Via: via}, nil
+		}
 	}
 	return nil, nil
 }

@@ -18,6 +18,8 @@ type Manager struct {
 
 	rulesMu sync.RWMutex
 	rules   map[string]RuleFunc
+
+	maxDepth int
 }
 
 // Option configures a Manager.
@@ -34,7 +36,7 @@ func New(store Store, opts ...Option) *Manager {
 	if store == nil {
 		panic("gatekeeper: nil Store")
 	}
-	m := &Manager{store: store, now: time.Now, rules: map[string]RuleFunc{}}
+	m := &Manager{store: store, now: time.Now, rules: map[string]RuleFunc{}, maxDepth: DefaultMaxDelegationDepth}
 	for _, o := range opts {
 		o(m)
 	}
