@@ -131,6 +131,21 @@ next, _ := m.ListAudit(ctx, gatekeeper.AuditFilter{AfterSeq: page[len(page)-1].S
 - Audit rows have no foreign key to items; deleting an item keeps its history. In SQLite the table is append-only except for `PruneAudit` (an `UPDATE` trigger aborts edits).
 - Writes made directly on a `Store` still produce entries, with the actor and time taken from the context you pass (time falls back to now).
 
+## Read cache
+
+`cachestore` wraps any `Store` and serves the evaluator's reads (items, hierarchy edges, assignments, delegations) from memory. Several processes can share one database: the cache remembers the store revision (`LatestAuditSeq`) it was filled under, and `Manager` calls its `Sync` once at the start of every access decision to compare revisions and drop the cache if another process wrote.
+
+```go
+store := cachestore.New(sqliteStore, cachestore.MaxStaleness(0)) // 0 is the default
+m := gatekeeper.New(store)
+```
+
+- `MaxStaleness(0)`: a write by any process is visible to the next `Check` everywhere, at the price of one cheap revision query per decision instead of dozens of reads.
+- `MaxStaleness(d)`: the revision is probed at most once per `d`, so a revoke made by ANOTHER process can take up to `d` to take effect. Writes through the same cache invalidate it at once. Choose `d` as the revocation latency you can accept.
+- `MaxEntries(n)` (default 100000) bounds memory; on overflow the whole cache is dropped.
+- Approval requests, votes, audit and `List*` calls are never cached, errors are never cached, and returned values are copies. A failed revision probe fails the check closed.
+- Pass the cache, not the raw store, to every `Manager` in the process. Writes that bypass it (another process, or the inner store directly) are seen only through the revision probe.
+
 ## Backends
 
 | Package | Use |
