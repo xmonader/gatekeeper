@@ -208,7 +208,11 @@ func (m *Manager) Vote(ctx context.Context, requestID, approver string, approve 
 		return r, err
 	}
 	if !approve && p.Veto {
-		if err := m.store.TransitionApprovalRequest(ctx, r.ID, ApprovalPending, ApprovalRejected, now); err != nil {
+		err := m.store.TransitionApprovalRequest(ctx, r.ID, ApprovalPending, ApprovalRejected, now)
+		if errors.Is(err, ErrConflict) {
+			return r, fmt.Errorf("request %q closed before the veto applied: %w", r.ID, ErrApprovalClosed)
+		}
+		if err != nil {
 			return r, err
 		}
 		r.Status, r.ClosedAt = ApprovalRejected, now
