@@ -1,6 +1,7 @@
 package gatekeeper
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"testing"
@@ -40,13 +41,22 @@ func TestParamsDigestRejectsLossyValues(t *testing.T) {
 		"nan":                 {"x": math.NaN()},
 		"int-keyed map":       {"m": map[int]string{1: "a"}},
 		"custom marshaler":    {"x": lossy(5)},
+		"byte slice":          {"cmd": []byte("rm -rf /")},
+		"named byte slice":    {"cmd": json.RawMessage(`1`)},
+		"json.Number":         {"n": json.Number("100")},
+		"float32":             {"f": float32(0.1)},
 	} {
 		if _, err := ParamsDigest(p); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: err = %v, want ErrInvalid", name, err)
 		}
 	}
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+	if _, err := ParamsDigest(cyclic); !errors.Is(err, ErrInvalid) {
+		t.Errorf("cyclic params: err = %v, want ErrInvalid", err)
+	}
 	ok := map[string]any{"s": "é", "n": 1, "u": uint8(2), "f": 1.5, "b": true, "nil": nil,
-		"list": []string{"a"}, "arr": [2]int{1, 2}, "m": map[string]int{"k": 1}, "any": []any{1, "x"}}
+		"list": []string{"a"}, "arr": [2]int{1, 2}, "bytes-as-array": [2]byte{1, 2}, "m": map[string]int{"k": 1}, "any": []any{1, "x"}}
 	if _, err := ParamsDigest(ok); err != nil {
 		t.Fatalf("plain values rejected: %v", err)
 	}

@@ -18,15 +18,18 @@ import (
 // nil and empty maps are equal.
 //
 // Only values that encode to JSON without loss are accepted: nil, bools,
-// numbers, valid UTF-8 strings, and slices, arrays and string-keyed maps
-// of those. Structs and pointers are rejected because their encoding can
-// hide fields, and invalid UTF-8 is rejected because the encoder would
-// rewrite it; either would let two different actions share one approval.
+// integers, float64, valid UTF-8 strings, and slices, arrays and
+// string-keyed maps of those, nested at most 32 levels. Rejected, because
+// each would let two different actions share one approval: structs and
+// pointers (hidden fields), invalid UTF-8 (rewritten by the encoder),
+// byte slices (encoded as base64 strings), json.Number (a string encoded
+// as a number), float32 (rounded when encoded), custom marshalers, and
+// cyclic values. Integers and floats with equal values digest the same.
 func ParamsDigest(params map[string]any) (string, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
-	if err := checkPlain(reflect.ValueOf(params), "params"); err != nil {
+	if err := checkPlain(reflect.ValueOf(params), "params", 0); err != nil {
 		return "", err
 	}
 	b, err := json.Marshal(params)
@@ -73,9 +76,18 @@ func (m *Manager) RequestApproval(ctx context.Context, req Request) (ApprovalReq
 var (
 	jsonMarshaler = reflect.TypeFor[json.Marshaler]()
 	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
+	jsonNumber    = reflect.TypeFor[json.Number]()
 )
 
-func checkPlain(v reflect.Value, path string) error {
+const maxParamsDepth = 32
+
+func checkPlain(v reflect.Value, path string, depth int) error {
+	if depth > maxParamsDepth {
+		return fmt.Errorf("%w: %s nested deeper than %d levels (or cyclic)", ErrInvalid, path, maxParamsDepth)
+	}
+	if v.IsValid() && v.Type() == jsonNumber {
+		return fmt.Errorf("%w: %s is a json.Number; pass an int or float64", ErrInvalid, path)
+	}
 	if v.IsValid() && v.Kind() != reflect.Interface && (v.Type().Implements(jsonMarshaler) || v.Type().Implements(textMarshaler)) {
 		return fmt.Errorf("%w: %s has custom marshaling type %s", ErrInvalid, path, v.Type())
 	}
@@ -83,8 +95,10 @@ func checkPlain(v reflect.Value, path string) error {
 	case reflect.Invalid, reflect.Bool,
 		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-		reflect.Float32, reflect.Float64:
+		reflect.Float64:
 		return nil
+	case reflect.Float32:
+		return fmt.Errorf("%w: %s is float32; pass a float64", ErrInvalid, path)
 	case reflect.String:
 		if !utf8.ValidString(v.String()) {
 			return fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalid, path)
@@ -94,10 +108,13 @@ func checkPlain(v reflect.Value, path string) error {
 		if v.IsNil() {
 			return nil
 		}
-		return checkPlain(v.Elem(), path)
+		return checkPlain(v.Elem(), path, depth)
 	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+			return fmt.Errorf("%w: %s is a byte slice; pass a string", ErrInvalid, path)
+		}
 		for i := 0; i < v.Len(); i++ {
-			if err := checkPlain(v.Index(i), fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := checkPlain(v.Index(i), fmt.Sprintf("%s[%d]", path, i), depth+1); err != nil {
 				return err
 			}
 		}
@@ -112,7 +129,7 @@ func checkPlain(v reflect.Value, path string) error {
 			if !utf8.ValidString(k) {
 				return fmt.Errorf("%w: key %q in %s is not valid UTF-8", ErrInvalid, k, path)
 			}
-			if err := checkPlain(it.Value(), path+"."+k); err != nil {
+			if err := checkPlain(it.Value(), path+"."+k, depth+1); err != nil {
 				return err
 			}
 		}
