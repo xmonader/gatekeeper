@@ -41,6 +41,12 @@ func TestWindowValid(t *testing.T) {
 	if (Window{NotBefore: t0.Add(time.Second), NotAfter: t0}).Valid() {
 		t.Fatal("inverted window must be invalid")
 	}
+	if !(Window{NotAfter: time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)}).Valid() {
+		t.Fatal("year 9999 must be valid")
+	}
+	if (Window{NotAfter: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}).Valid() {
+		t.Fatal("year 10000 must be invalid")
+	}
 }
 
 func TestValidateName(t *testing.T) {

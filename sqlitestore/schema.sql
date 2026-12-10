@@ -4,8 +4,8 @@ CREATE TABLE items (
 	description TEXT NOT NULL DEFAULT '',
 	rule        TEXT NOT NULL DEFAULT '',
 	approval    TEXT,
-	created_at  INTEGER,
-	updated_at  INTEGER
+	created_at  TEXT,
+	updated_at  TEXT
 );
 
 CREATE TABLE item_children (
@@ -20,11 +20,11 @@ CREATE TABLE assignments (
 	subject    TEXT NOT NULL,
 	item       TEXT NOT NULL REFERENCES items(name) ON DELETE CASCADE,
 	domain     TEXT NOT NULL,
-	not_before INTEGER,
-	not_after  INTEGER,
+	not_before TEXT,
+	not_after  TEXT,
 	rule       TEXT NOT NULL DEFAULT '',
 	delegable  INTEGER NOT NULL,
-	created_at INTEGER
+	created_at TEXT
 );
 CREATE INDEX assignments_subject ON assignments(subject);
 CREATE INDEX assignments_item ON assignments(item);
@@ -35,10 +35,10 @@ CREATE TABLE delegations (
 	delegate    TEXT NOT NULL,
 	item        TEXT NOT NULL REFERENCES items(name) ON DELETE CASCADE,
 	domain      TEXT NOT NULL,
-	not_before  INTEGER,
-	not_after   INTEGER,
+	not_before  TEXT,
+	not_after   TEXT,
 	redelegable INTEGER NOT NULL,
-	created_at  INTEGER
+	created_at  TEXT
 );
 CREATE INDEX delegations_delegate ON delegations(delegate);
 CREATE INDEX delegations_delegator ON delegations(delegator);
@@ -51,9 +51,9 @@ CREATE TABLE approval_requests (
 	domain        TEXT NOT NULL,
 	params_digest TEXT NOT NULL,
 	status        INTEGER NOT NULL,
-	created_at    INTEGER,
-	expires_at    INTEGER,
-	closed_at     INTEGER
+	created_at    TEXT,
+	expires_at    TEXT,
+	closed_at     TEXT
 );
 
 CREATE TABLE approval_votes (
@@ -61,6 +61,6 @@ CREATE TABLE approval_votes (
 	approver   TEXT NOT NULL,
 	approve    INTEGER NOT NULL,
 	comment    TEXT NOT NULL DEFAULT '',
-	at         INTEGER,
+	at         TEXT,
 	PRIMARY KEY (request_id, approver)
 );

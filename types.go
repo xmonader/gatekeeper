@@ -68,9 +68,21 @@ func (w Window) Contains(t time.Time) bool {
 	return true
 }
 
-// Valid reports whether the window is non-empty.
+// Valid reports whether the window is non-empty and both bounds fall in
+// years 1 through 9999, the range every store must represent exactly.
 func (w Window) Valid() bool {
+	if !storableTime(w.NotBefore) || !storableTime(w.NotAfter) {
+		return false
+	}
 	return w.NotBefore.IsZero() || w.NotAfter.IsZero() || w.NotBefore.Before(w.NotAfter)
+}
+
+func storableTime(t time.Time) bool {
+	if t.IsZero() {
+		return true
+	}
+	y := t.UTC().Year()
+	return y >= 1 && y <= 9999
 }
 
 // Assignment grants an item to a subject in a domain, optionally limited in

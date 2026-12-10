@@ -802,6 +802,20 @@ func RunManager(t *testing.T, newStore Factory) {
 			t.Fatalf("%d consumers allowed, want exactly 1", allowed)
 		}
 	})
+
+	t.Run("FarFutureWindows", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "future", Item: "editor",
+			Window: gk.Window{NotBefore: time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)}})
+		e.assign(gk.Assignment{Subject: "forever", Item: "editor",
+			Window: gk.Window{NotAfter: time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)}})
+		e.expect(gk.Deny, "future", "posts:read", "")
+		e.expect(gk.Allow, "forever", "posts:read", "")
+		_, err := e.m.Assign(e.ctx, gk.Assignment{Subject: "x", Item: "editor",
+			Window: gk.Window{NotAfter: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}})
+		wantErr(t, err, gk.ErrInvalid)
+	})
 }
 
 // wire sets up a protected wire:send permission in domain acme: alice may

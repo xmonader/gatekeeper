@@ -11,6 +11,9 @@ import (
 // and parents by name; assignments and delegations by CreatedAt then ID;
 // votes by At then Approver.
 //
+// Stores must round-trip times exactly (to the nanosecond) for years 1
+// through 9999.
+//
 // Stores enforce structural integrity (existence, uniqueness, acyclicity,
 // cascades). Business rules such as item-type compatibility live in Manager.
 type Store interface {

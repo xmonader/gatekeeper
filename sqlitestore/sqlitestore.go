@@ -120,18 +120,42 @@ func mapErr(err error) error {
 	return err
 }
 
-func encTime(t time.Time) sql.NullInt64 {
+// timeLayout is fixed-width, so stored values sort chronologically as text
+// and cover years 1-9999 at nanosecond precision (int64 Unix nanoseconds
+// overflow after 2262).
+const timeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func encTime(t time.Time) sql.NullString {
 	if t.IsZero() {
-		return sql.NullInt64{}
+		return sql.NullString{}
 	}
-	return sql.NullInt64{Int64: t.UnixNano(), Valid: true}
+	return sql.NullString{String: t.UTC().Format(timeLayout), Valid: true}
 }
 
-func decTime(n sql.NullInt64) time.Time {
-	if !n.Valid {
-		return time.Time{}
+// nullTime scans a stored timestamp.
+type nullTime struct{ T time.Time }
+
+func (n *nullTime) Scan(v any) error {
+	switch x := v.(type) {
+	case nil:
+		n.T = time.Time{}
+		return nil
+	case string:
+		return n.parse(x)
+	case []byte:
+		return n.parse(string(x))
+	default:
+		return fmt.Errorf("sqlitestore: unexpected time column type %T", v)
 	}
-	return time.Unix(0, n.Int64).UTC()
+}
+
+func (n *nullTime) parse(s string) error {
+	t, err := time.Parse(timeLayout, s)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: corrupt timestamp %q: %w", s, err)
+	}
+	n.T = t
+	return nil
 }
 
 // policyJSON is the stored form of ApprovalPolicy, decoupled from Go names.
@@ -209,7 +233,7 @@ const itemCols = "name, type, description, rule, approval, created_at, updated_a
 func scanItem(r scanner) (gk.Item, error) {
 	var it gk.Item
 	var pol sql.NullString
-	var c, u sql.NullInt64
+	var c, u nullTime
 	if err := r.Scan(&it.Name, &it.Type, &it.Description, &it.Rule, &pol, &c, &u); err != nil {
 		return gk.Item{}, err
 	}
@@ -217,7 +241,7 @@ func scanItem(r scanner) (gk.Item, error) {
 	if err != nil {
 		return gk.Item{}, err
 	}
-	it.Approval, it.CreatedAt, it.UpdatedAt = p, decTime(c), decTime(u)
+	it.Approval, it.CreatedAt, it.UpdatedAt = p, c.T, u.T
 	return it, nil
 }
 
@@ -323,11 +347,11 @@ const asgCols = "id, subject, item, domain, not_before, not_after, rule, delegab
 
 func scanAssignment(r scanner) (gk.Assignment, error) {
 	var a gk.Assignment
-	var nb, na, c sql.NullInt64
+	var nb, na, c nullTime
 	if err := r.Scan(&a.ID, &a.Subject, &a.Item, &a.Domain, &nb, &na, &a.Rule, &a.Delegable, &c); err != nil {
 		return gk.Assignment{}, err
 	}
-	a.NotBefore, a.NotAfter, a.CreatedAt = decTime(nb), decTime(na), decTime(c)
+	a.NotBefore, a.NotAfter, a.CreatedAt = nb.T, na.T, c.T
 	return a, nil
 }
 
@@ -368,11 +392,11 @@ const delCols = "id, delegator, delegate, item, domain, not_before, not_after, r
 
 func scanDelegation(r scanner) (gk.Delegation, error) {
 	var d gk.Delegation
-	var nb, na, c sql.NullInt64
+	var nb, na, c nullTime
 	if err := r.Scan(&d.ID, &d.Delegator, &d.Delegate, &d.Item, &d.Domain, &nb, &na, &d.Redelegable, &c); err != nil {
 		return gk.Delegation{}, err
 	}
-	d.NotBefore, d.NotAfter, d.CreatedAt = decTime(nb), decTime(na), decTime(c)
+	d.NotBefore, d.NotAfter, d.CreatedAt = nb.T, na.T, c.T
 	return d, nil
 }
 
@@ -418,11 +442,11 @@ const reqCols = "id, requester, permission, domain, params_digest, status, creat
 
 func scanRequest(r scanner) (gk.ApprovalRequest, error) {
 	var a gk.ApprovalRequest
-	var c, e, cl sql.NullInt64
+	var c, e, cl nullTime
 	if err := r.Scan(&a.ID, &a.Requester, &a.Permission, &a.Domain, &a.ParamsDigest, &a.Status, &c, &e, &cl); err != nil {
 		return gk.ApprovalRequest{}, err
 	}
-	a.CreatedAt, a.ExpiresAt, a.ClosedAt = decTime(c), decTime(e), decTime(cl)
+	a.CreatedAt, a.ExpiresAt, a.ClosedAt = c.T, e.T, cl.T
 	return a, nil
 }
 
@@ -454,11 +478,11 @@ func (s *Store) AddVote(ctx context.Context, v gk.Vote) error {
 
 func scanVote(r scanner) (gk.Vote, error) {
 	var v gk.Vote
-	var at sql.NullInt64
+	var at nullTime
 	if err := r.Scan(&v.RequestID, &v.Approver, &v.Approve, &v.Comment, &at); err != nil {
 		return gk.Vote{}, err
 	}
-	v.At = decTime(at)
+	v.At = at.T
 	return v, nil
 }
 
