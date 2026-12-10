@@ -41,6 +41,9 @@ type Store struct {
 
 	requests map[string]gk.ApprovalRequest
 	votes    map[string][]gk.Vote
+
+	audit   []gk.AuditEntry // ascending by Seq
+	auditHi uint64          // highest Seq ever issued; survives PruneAudit
 }
 
 var _ gk.Store = (*Store)(nil)
@@ -87,23 +90,34 @@ func delFrom(idx map[string]set, key, val string) {
 	}
 }
 
-func (s *Store) CreateItem(_ context.Context, it gk.Item) error {
+func (s *Store) CreateItem(ctx context.Context, it gk.Item) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.items[it.Name]; ok {
 		return fmt.Errorf("item %q: %w", it.Name, gk.ErrExists)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditItemCreate, "", it.Name, "", it)
+	if err != nil {
+		return err
+	}
 	s.items[it.Name] = copyItem(it)
+	s.appendAudit(e)
 	return nil
 }
 
-func (s *Store) UpdateItem(_ context.Context, it gk.Item) error {
+func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.items[it.Name]; !ok {
+	before, ok := s.items[it.Name]
+	if !ok {
 		return fmt.Errorf("item %q: %w", it.Name, gk.ErrNotFound)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditItemUpdate, "", it.Name, "", gk.ItemUpdateDetail{Before: before, After: it})
+	if err != nil {
+		return err
+	}
 	s.items[it.Name] = copyItem(it)
+	s.appendAudit(e)
 	return nil
 }
 
@@ -117,11 +131,32 @@ func (s *Store) GetItem(_ context.Context, name string) (gk.Item, error) {
 	return copyItem(it), nil
 }
 
-func (s *Store) DeleteItem(_ context.Context, name string) error {
+func (s *Store) DeleteItem(ctx context.Context, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.items[name]; !ok {
+	it, ok := s.items[name]
+	if !ok {
 		return fmt.Errorf("item %q: %w", name, gk.ErrNotFound)
+	}
+	cascade := gk.CascadeCounts{Edges: len(s.children[name]) + len(s.parents[name])}
+	for _, a := range s.assignments {
+		if a.Item == name {
+			cascade.Assignments++
+		}
+	}
+	for _, d := range s.delegations {
+		if d.Item == name {
+			cascade.Delegations++
+		}
+	}
+	for _, r := range s.requests {
+		if r.Permission == name {
+			cascade.ApprovalRequests++
+		}
+	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditItemDelete, "", name, "", gk.ItemDeleteDetail{Item: it, Cascaded: cascade})
+	if err != nil {
+		return err
 	}
 	delete(s.items, name)
 	for c := range s.children[name] {
@@ -148,6 +183,7 @@ func (s *Store) DeleteItem(_ context.Context, name string) error {
 			delete(s.votes, id)
 		}
 	}
+	s.appendAudit(e)
 	return nil
 }
 
@@ -183,7 +219,7 @@ func (s *Store) reachable(from, to string) bool {
 	return false
 }
 
-func (s *Store) AddChild(_ context.Context, parent, child string) error {
+func (s *Store) AddChild(ctx context.Context, parent, child string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, n := range []string{parent, child} {
@@ -197,19 +233,29 @@ func (s *Store) AddChild(_ context.Context, parent, child string) error {
 	if s.reachable(child, parent) {
 		return fmt.Errorf("edge %q -> %q: %w", parent, child, gk.ErrCycle)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditEdgeAdd, "", parent, "", gk.EdgeDetail{Parent: parent, Child: child})
+	if err != nil {
+		return err
+	}
 	addTo(s.children, parent, child)
 	addTo(s.parents, child, parent)
+	s.appendAudit(e)
 	return nil
 }
 
-func (s *Store) RemoveChild(_ context.Context, parent, child string) error {
+func (s *Store) RemoveChild(ctx context.Context, parent, child string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.children[parent][child]; !ok {
 		return fmt.Errorf("edge %q -> %q: %w", parent, child, gk.ErrNotFound)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditEdgeRemove, "", parent, "", gk.EdgeDetail{Parent: parent, Child: child})
+	if err != nil {
+		return err
+	}
 	delFrom(s.children, parent, child)
 	delFrom(s.parents, child, parent)
+	s.appendAudit(e)
 	return nil
 }
 
@@ -243,7 +289,7 @@ func sortDelegations(ds []gk.Delegation) {
 	})
 }
 
-func (s *Store) CreateAssignment(_ context.Context, a gk.Assignment) error {
+func (s *Store) CreateAssignment(ctx context.Context, a gk.Assignment) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.items[a.Item]; !ok {
@@ -252,8 +298,13 @@ func (s *Store) CreateAssignment(_ context.Context, a gk.Assignment) error {
 	if _, ok := s.assignments[a.ID]; ok {
 		return fmt.Errorf("assignment %q: %w", a.ID, gk.ErrExists)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditAssignmentCreate, a.Subject, a.Item, a.Domain, a)
+	if err != nil {
+		return err
+	}
 	s.assignments[a.ID] = a
 	addTo(s.asgBySubj, a.Subject, a.ID)
+	s.appendAudit(e)
 	return nil
 }
 
@@ -273,13 +324,19 @@ func (s *Store) deleteAssignmentLocked(id string) {
 	delFrom(s.asgBySubj, a.Subject, id)
 }
 
-func (s *Store) DeleteAssignment(_ context.Context, id string) error {
+func (s *Store) DeleteAssignment(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.assignments[id]; !ok {
+	a, ok := s.assignments[id]
+	if !ok {
 		return fmt.Errorf("assignment %q: %w", id, gk.ErrNotFound)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditAssignmentDelete, a.Subject, a.Item, a.Domain, a)
+	if err != nil {
+		return err
+	}
 	s.deleteAssignmentLocked(id)
+	s.appendAudit(e)
 	return nil
 }
 
@@ -305,7 +362,7 @@ func (s *Store) ListAssignments(_ context.Context) ([]gk.Assignment, error) {
 	return out, nil
 }
 
-func (s *Store) CreateDelegation(_ context.Context, d gk.Delegation) error {
+func (s *Store) CreateDelegation(ctx context.Context, d gk.Delegation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.items[d.Item]; !ok {
@@ -314,9 +371,14 @@ func (s *Store) CreateDelegation(_ context.Context, d gk.Delegation) error {
 	if _, ok := s.delegations[d.ID]; ok {
 		return fmt.Errorf("delegation %q: %w", d.ID, gk.ErrExists)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditDelegationCreate, d.Delegate, d.Item, d.Domain, d)
+	if err != nil {
+		return err
+	}
 	s.delegations[d.ID] = d
 	addTo(s.delByTo, d.Delegate, d.ID)
 	addTo(s.delByFrom, d.Delegator, d.ID)
+	s.appendAudit(e)
 	return nil
 }
 
@@ -337,13 +399,19 @@ func (s *Store) deleteDelegationLocked(id string) {
 	delFrom(s.delByFrom, d.Delegator, id)
 }
 
-func (s *Store) DeleteDelegation(_ context.Context, id string) error {
+func (s *Store) DeleteDelegation(ctx context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.delegations[id]; !ok {
+	d, ok := s.delegations[id]
+	if !ok {
 		return fmt.Errorf("delegation %q: %w", id, gk.ErrNotFound)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditDelegationDelete, d.Delegate, d.Item, d.Domain, d)
+	if err != nil {
+		return err
+	}
 	s.deleteDelegationLocked(id)
+	s.appendAudit(e)
 	return nil
 }
 
@@ -379,7 +447,7 @@ func (s *Store) ListDelegations(_ context.Context) ([]gk.Delegation, error) {
 	return out, nil
 }
 
-func (s *Store) CreateApprovalRequest(_ context.Context, r gk.ApprovalRequest) error {
+func (s *Store) CreateApprovalRequest(ctx context.Context, r gk.ApprovalRequest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.items[r.Permission]; !ok {
@@ -388,7 +456,12 @@ func (s *Store) CreateApprovalRequest(_ context.Context, r gk.ApprovalRequest) e
 	if _, ok := s.requests[r.ID]; ok {
 		return fmt.Errorf("approval request %q: %w", r.ID, gk.ErrExists)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditApprovalRequest, r.Requester, r.Permission, r.Domain, r)
+	if err != nil {
+		return err
+	}
 	s.requests[r.ID] = r
+	s.appendAudit(e)
 	return nil
 }
 
@@ -402,10 +475,11 @@ func (s *Store) GetApprovalRequest(_ context.Context, id string) (gk.ApprovalReq
 	return r, nil
 }
 
-func (s *Store) AddVote(_ context.Context, v gk.Vote) error {
+func (s *Store) AddVote(ctx context.Context, v gk.Vote) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.requests[v.RequestID]; !ok {
+	req, ok := s.requests[v.RequestID]
+	if !ok {
 		return fmt.Errorf("approval request %q: %w", v.RequestID, gk.ErrNotFound)
 	}
 	for _, existing := range s.votes[v.RequestID] {
@@ -413,7 +487,13 @@ func (s *Store) AddVote(_ context.Context, v gk.Vote) error {
 			return fmt.Errorf("vote by %q: %w", v.Approver, gk.ErrExists)
 		}
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.AuditApprovalVote, v.Approver, req.Permission, req.Domain,
+		gk.VoteDetail{Vote: v, Permission: req.Permission})
+	if err != nil {
+		return err
+	}
 	s.votes[v.RequestID] = append(s.votes[v.RequestID], v)
+	s.appendAudit(e)
 	return nil
 }
 
@@ -430,7 +510,7 @@ func (s *Store) Votes(_ context.Context, requestID string) ([]gk.Vote, error) {
 	return out, nil
 }
 
-func (s *Store) TransitionApprovalRequest(_ context.Context, id string, from, to gk.ApprovalStatus, closedAt time.Time) error {
+func (s *Store) TransitionApprovalRequest(ctx context.Context, id string, from, to gk.ApprovalStatus, closedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.requests[id]
@@ -440,8 +520,57 @@ func (s *Store) TransitionApprovalRequest(_ context.Context, id string, from, to
 	if r.Status != from {
 		return fmt.Errorf("approval request %q is %s, not %s: %w", id, r.Status, from, gk.ErrConflict)
 	}
+	e, err := gk.NewAuditEntry(ctx, gk.TransitionAction(to), r.Requester, r.Permission, r.Domain,
+		gk.TransitionDetail{RequestID: id, From: from.String(), To: to.String(), ClosedAt: closedAt})
+	if err != nil {
+		return err
+	}
 	r.Status = to
 	r.ClosedAt = closedAt
 	s.requests[id] = r
+	s.appendAudit(e)
 	return nil
+}
+
+// appendAudit assigns the next Seq and stores e. The caller holds s.mu and
+// has already applied the mutation e describes.
+func (s *Store) appendAudit(e gk.AuditEntry) {
+	s.auditHi++
+	e.Seq = s.auditHi
+	s.audit = append(s.audit, e)
+}
+
+func (s *Store) ListAudit(_ context.Context, f gk.AuditFilter) ([]gk.AuditEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	limit := f.ClampedLimit()
+	i := sort.Search(len(s.audit), func(i int) bool { return s.audit[i].Seq > f.AfterSeq })
+	out := []gk.AuditEntry{}
+	for ; i < len(s.audit) && len(out) < limit; i++ {
+		if e := s.audit[i]; f.Matches(e) {
+			e.Detail = append([]byte(nil), e.Detail...)
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) LatestAuditSeq(_ context.Context) (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.auditHi, nil
+}
+
+func (s *Store) PruneAudit(_ context.Context, before time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]gk.AuditEntry, 0, len(s.audit))
+	for _, e := range s.audit {
+		if !e.At.Before(before) {
+			kept = append(kept, e)
+		}
+	}
+	n := len(s.audit) - len(kept)
+	s.audit = kept
+	return n, nil
 }

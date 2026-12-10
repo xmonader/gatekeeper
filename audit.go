@@ -24,7 +24,22 @@ const (
 	AuditApprovalVote     AuditAction = "approval.vote"
 	AuditApprovalConsume  AuditAction = "approval.consume"
 	AuditApprovalReject   AuditAction = "approval.reject"
+	// AuditApprovalTransition covers any other status change.
+	AuditApprovalTransition AuditAction = "approval.transition"
 )
+
+// TransitionAction maps the status an approval request moves to onto the
+// audit action recorded for it.
+func TransitionAction(to ApprovalStatus) AuditAction {
+	switch to {
+	case ApprovalConsumed:
+		return AuditApprovalConsume
+	case ApprovalRejected:
+		return AuditApprovalReject
+	default:
+		return AuditApprovalTransition
+	}
+}
 
 // MaxAuditLimit is the largest page ListAudit returns. A zero, negative or
 // larger AuditFilter.Limit is clamped to it; page with AfterSeq.
