@@ -127,7 +127,6 @@ type evaluator struct {
 	structural bool
 	// exclude, if set, is a subject no delegation chain may pass through.
 	exclude string
-	memoPos map[memoKey]memoGrant
 	memoNeg map[memoKey]int
 }
 
@@ -135,7 +134,7 @@ func (m *Manager) newEvaluator(ctx context.Context, req Request) *evaluator {
 	return &evaluator{
 		m: m, ctx: ctx, now: m.clock(), req: req,
 		items: map[string]Item{}, parents: map[string][]string{}, visiting: map[string]bool{},
-		memoPos: map[memoKey]memoGrant{}, memoNeg: map[memoKey]int{},
+		memoNeg: map[memoKey]int{},
 	}
 }
 
@@ -231,15 +230,15 @@ func (e *evaluator) ancestors(holder, target string) (map[string][]string, error
 // requesting subject. delegableOnly restricts it to grants the holder may
 // pass on. Direct assignments are preferred over delegations.
 //
-// Results are memoized per (holder, delegableOnly) for the evaluation, so a
-// check visits each subject a bounded number of times instead of once per
-// path. A grant found at depth d is reused at any depth <= d (more hop
-// budget left). A denial proven at depth d is reused at any depth >= d.
-// Denials where the cycle guard cut a branch are not cached. This is
-// conservative: every node except the requesting subject succeeds as soon
-// as any child does, and the requesting subject stays on the chain for the
-// whole evaluation, so such denials would be safe to reuse. The guard
-// keeps the cache correct even if that invariant changes.
+// Denials are memoized per (holder, delegableOnly) for the evaluation, so
+// a denied check visits each subject a bounded number of times instead of
+// once per path. A denial proven at depth d is reused at any depth >= d
+// (less hop budget left). Grants need no cache: the first one found ends
+// the evaluation. Denials where the cycle guard cut a branch are not
+// cached. This is conservative: every node except the requesting subject
+// succeeds as soon as any child does, and the requesting subject stays on
+// the chain for the whole evaluation, so such denials would be safe to
+// reuse. The guard keeps the cache correct even if that invariant changes.
 func (e *evaluator) holds(holder string, depth int, delegableOnly bool) (*Grant, error) {
 	g, _, err := e.holdsMemo(holder, depth, delegableOnly)
 	return g, err
@@ -250,16 +249,8 @@ type memoKey struct {
 	delegable bool
 }
 
-type memoGrant struct {
-	g     *Grant
-	depth int
-}
-
 func (e *evaluator) holdsMemo(holder string, depth int, delegableOnly bool) (*Grant, bool, error) {
 	k := memoKey{holder, delegableOnly}
-	if p, ok := e.memoPos[k]; ok && depth <= p.depth {
-		return p.g, false, nil
-	}
 	if d, ok := e.memoNeg[k]; ok && depth >= d {
 		return nil, false, nil
 	}
@@ -267,11 +258,7 @@ func (e *evaluator) holdsMemo(holder string, depth int, delegableOnly bool) (*Gr
 	if err != nil {
 		return nil, false, err
 	}
-	if g != nil {
-		if p, ok := e.memoPos[k]; !ok || depth > p.depth {
-			e.memoPos[k] = memoGrant{g, depth}
-		}
-	} else if !cut {
+	if g == nil && !cut {
 		if d, ok := e.memoNeg[k]; !ok || depth < d {
 			e.memoNeg[k] = depth
 		}
