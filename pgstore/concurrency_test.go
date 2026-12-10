@@ -2,6 +2,7 @@ package pgstore_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -130,6 +131,51 @@ func TestConcurrentRandomEdgesStayAcyclic(t *testing.T) {
 	}
 	if seen != len(list) {
 		t.Fatalf("hierarchy has a cycle: only %d of %d items topologically sortable", seen, len(list))
+	}
+}
+
+// Deleting both ends of an edge at once must report that edge exactly once
+// across the two audit entries.
+func TestConcurrentDeleteCountsSharedEdgeOnce(t *testing.T) {
+	ctx := context.Background()
+	dsn := newDatabase(t)
+	pools := []*pgstore.Store{openStore(t, dsn), openStore(t, dsn)}
+	for r := 0; r < 40; r++ {
+		names := []string{fmt.Sprintf("x%d", r), fmt.Sprintf("y%d", r)}
+		for _, n := range names {
+			if err := pools[0].CreateItem(ctx, gk.Item{Name: n, Type: gk.RoleType}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := pools[0].AddChild(ctx, names[0], names[1]); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for i := range names {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := pools[i].DeleteItem(ctx, names[i]); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		total := 0
+		for _, n := range names {
+			es, err := pools[0].ListAudit(ctx, gk.AuditFilter{Item: n, Action: gk.AuditItemDelete})
+			if err != nil || len(es) != 1 {
+				t.Fatalf("delete entries for %s = %v, %v", n, es, err)
+			}
+			var d gk.ItemDeleteDetail
+			if err := json.Unmarshal(es[0].Detail, &d); err != nil {
+				t.Fatal(err)
+			}
+			total += d.Cascaded.Edges
+		}
+		if total != 1 {
+			t.Fatalf("round %d: edge counted %d times across both delete entries, want 1", r, total)
+		}
 	}
 }
 

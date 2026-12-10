@@ -82,15 +82,17 @@ func (s *Store) DeleteItem(ctx context.Context, name string) error {
 		if err != nil {
 			return err
 		}
+		// Each statement deletes and counts the same rows atomically, so
+		// concurrent deletes of neighbouring items never both claim an edge.
 		var c gk.CascadeCounts
 		counts := []struct {
 			dst   *int
 			query string
 		}{
-			{&c.Edges, "SELECT COUNT(*) FROM item_children WHERE parent = $1 OR child = $1"},
-			{&c.Assignments, "SELECT COUNT(*) FROM assignments WHERE item = $1"},
-			{&c.Delegations, "SELECT COUNT(*) FROM delegations WHERE item = $1"},
-			{&c.ApprovalRequests, "SELECT COUNT(*) FROM approval_requests WHERE permission = $1"},
+			{&c.Edges, "WITH d AS (DELETE FROM item_children WHERE parent = $1 OR child = $1 RETURNING 1) SELECT COUNT(*) FROM d"},
+			{&c.Assignments, "WITH d AS (DELETE FROM assignments WHERE item = $1 RETURNING 1) SELECT COUNT(*) FROM d"},
+			{&c.Delegations, "WITH d AS (DELETE FROM delegations WHERE item = $1 RETURNING 1) SELECT COUNT(*) FROM d"},
+			{&c.ApprovalRequests, "WITH d AS (DELETE FROM approval_requests WHERE permission = $1 RETURNING 1) SELECT COUNT(*) FROM d"},
 		}
 		for _, q := range counts {
 			if err := tx.QueryRowContext(ctx, q.query, name).Scan(q.dst); err != nil {
