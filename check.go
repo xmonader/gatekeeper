@@ -1,0 +1,191 @@
+package gatekeeper
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// Request asks whether Subject may use Item in Domain. Params are passed to
+// rules and, for approval-protected permissions, bind an approval to this
+// exact request.
+type Request struct {
+	Subject string
+	Item    string
+	Domain  string
+	Params  map[string]any
+}
+
+func (r Request) validate() error {
+	if err := validateName("subject", r.Subject); err != nil {
+		return err
+	}
+	if err := validateName("item", r.Item); err != nil {
+		return err
+	}
+	return validateDomain(r.Domain)
+}
+
+// Effect is the outcome of an access check.
+type Effect uint8
+
+const (
+	Deny Effect = iota
+	Allow
+	// NeedsApproval means the subject holds the permission but it is
+	// protected by an approval policy; see RequestApproval.
+	NeedsApproval
+)
+
+func (e Effect) String() string {
+	switch e {
+	case Deny:
+		return "deny"
+	case Allow:
+		return "allow"
+	case NeedsApproval:
+		return "needs-approval"
+	default:
+		return fmt.Sprintf("Effect(%d)", uint8(e))
+	}
+}
+
+// Decision is the result of Check. The zero value denies.
+type Decision struct {
+	Effect Effect
+	// Grant explains why the subject holds the item. Nil on Deny.
+	Grant *Grant
+}
+
+// Allowed reports whether the decision permits the action right now.
+func (d Decision) Allowed() bool { return d.Effect == Allow }
+
+// Grant is one link in the chain that gives Holder the requested item.
+// Exactly one of Assignment or Delegation is set. For a delegation, Via is
+// the delegator's own grant, recursively.
+type Grant struct {
+	Holder string
+	// Path lists items from the one granted down to the requested item.
+	Path       []string
+	Assignment *Assignment
+	Delegation *Delegation
+	Via        *Grant
+}
+
+// Root returns the grant at the top of a delegation chain: the assignment
+// that the whole chain derives from.
+func (g *Grant) Root() *Grant {
+	for g.Via != nil {
+		g = g.Via
+	}
+	return g
+}
+
+// Check decides whether req.Subject holds req.Item in req.Domain now.
+// It fails closed: any error comes with a Deny decision. An unknown item
+// yields ErrNotFound so typos surface instead of silently denying.
+func (m *Manager) Check(ctx context.Context, req Request) (Decision, error) {
+	if err := req.validate(); err != nil {
+		return Decision{}, err
+	}
+	e := m.newEvaluator(ctx, req)
+	if _, err := e.item(req.Item); err != nil {
+		return Decision{}, err
+	}
+	g, err := e.holds(req.Subject, req.Item, false)
+	if err != nil || g == nil {
+		return Decision{}, err
+	}
+	return Decision{Effect: Allow, Grant: g}, nil
+}
+
+// evaluator holds per-check state: the request, a fixed evaluation time and
+// caches of hierarchy lookups.
+type evaluator struct {
+	m       *Manager
+	ctx     context.Context
+	now     time.Time
+	req     Request
+	items   map[string]Item
+	parents map[string][]string
+}
+
+func (m *Manager) newEvaluator(ctx context.Context, req Request) *evaluator {
+	return &evaluator{
+		m: m, ctx: ctx, now: m.clock(), req: req,
+		items: map[string]Item{}, parents: map[string][]string{},
+	}
+}
+
+func (e *evaluator) item(name string) (Item, error) {
+	if it, ok := e.items[name]; ok {
+		return it, nil
+	}
+	it, err := e.m.store.GetItem(e.ctx, name)
+	if err != nil {
+		return Item{}, err
+	}
+	e.items[name] = it
+	return it, nil
+}
+
+func (e *evaluator) parentsOf(name string) ([]string, error) {
+	if ps, ok := e.parents[name]; ok {
+		return ps, nil
+	}
+	ps, err := e.m.store.Parents(e.ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	e.parents[name] = ps
+	return ps, nil
+}
+
+// ancestors returns every item that grants target (target included),
+// mapped to the shortest path from that item down to target.
+func (e *evaluator) ancestors(target string) (map[string][]string, error) {
+	paths := map[string][]string{target: {target}}
+	queue := []string{target}
+	for len(queue) > 0 {
+		n := queue[0]
+		queue = queue[1:]
+		ps, err := e.parentsOf(n)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range ps {
+			if _, seen := paths[p]; seen {
+				continue
+			}
+			paths[p] = append([]string{p}, paths[n]...)
+			queue = append(queue, p)
+		}
+	}
+	return paths, nil
+}
+
+// holds finds a grant giving holder the target item in the request's
+// domain at evaluation time. delegableOnly restricts it to grants the
+// holder may pass on.
+func (e *evaluator) holds(holder, target string, delegableOnly bool) (*Grant, error) {
+	anc, err := e.ancestors(target)
+	if err != nil {
+		return nil, err
+	}
+	as, err := e.m.store.AssignmentsBySubject(e.ctx, holder)
+	if err != nil {
+		return nil, err
+	}
+	for i := range as {
+		a := as[i]
+		path, ok := anc[a.Item]
+		if !ok || !domainCovers(a.Domain, e.req.Domain) || !a.Window.Contains(e.now) {
+			continue
+		}
+		if delegableOnly && !a.Delegable {
+			continue
+		}
+		return &Grant{Holder: holder, Path: path, Assignment: &a}, nil
+	}
+	return nil, nil
+}

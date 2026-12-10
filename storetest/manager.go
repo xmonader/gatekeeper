@@ -1,0 +1,263 @@
+package storetest
+
+import (
+	"context"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	gk "github.com/xmonader/gatekeeper"
+)
+
+// Clock is a settable time source for Manager tests.
+type Clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func NewClock(t time.Time) *Clock { return &Clock{t: t} }
+
+func (c *Clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *Clock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+func (c *Clock) Advance(d time.Duration) { c.Set(c.Now().Add(d)) }
+
+type env struct {
+	t     *testing.T
+	ctx   context.Context
+	m     *gk.Manager
+	clock *Clock
+}
+
+func newEnv(t *testing.T, newStore Factory, opts ...gk.Option) *env {
+	c := NewClock(base)
+	opts = append([]gk.Option{gk.WithClock(c.Now)}, opts...)
+	return &env{t: t, ctx: context.Background(), m: gk.New(newStore(t), opts...), clock: c}
+}
+
+func (e *env) role(names ...string) {
+	e.t.Helper()
+	for _, n := range names {
+		_, err := e.m.CreateItem(e.ctx, gk.Item{Name: n, Type: gk.RoleType})
+		must(e.t, err)
+	}
+}
+
+func (e *env) perm(names ...string) {
+	e.t.Helper()
+	for _, n := range names {
+		_, err := e.m.CreateItem(e.ctx, gk.Item{Name: n, Type: gk.PermissionType})
+		must(e.t, err)
+	}
+}
+
+func (e *env) child(parent string, children ...string) {
+	e.t.Helper()
+	for _, c := range children {
+		must(e.t, e.m.AddChild(e.ctx, parent, c))
+	}
+}
+
+func (e *env) assign(a gk.Assignment) gk.Assignment {
+	e.t.Helper()
+	out, err := e.m.Assign(e.ctx, a)
+	must(e.t, err)
+	return out
+}
+
+func (e *env) decide(subject, item, domain string, params map[string]any) gk.Decision {
+	e.t.Helper()
+	d, err := e.m.Check(e.ctx, gk.Request{Subject: subject, Item: item, Domain: domain, Params: params})
+	must(e.t, err)
+	return d
+}
+
+func (e *env) expect(want gk.Effect, subject, item, domain string) gk.Decision {
+	e.t.Helper()
+	d := e.decide(subject, item, domain, nil)
+	if d.Effect != want {
+		e.t.Fatalf("Check(%s, %s, %q) = %s, want %s", subject, item, domain, d.Effect, want)
+	}
+	if (d.Effect == gk.Deny) != (d.Grant == nil) {
+		e.t.Fatalf("Check(%s, %s, %q): effect %s with grant %+v", subject, item, domain, d.Effect, d.Grant)
+	}
+	return d
+}
+
+// blog builds: admin > editor > {posts:update > posts:read}, admin > users:manage.
+func (e *env) blog() {
+	e.t.Helper()
+	e.role("admin", "editor")
+	e.perm("posts:update", "posts:read", "users:manage")
+	e.child("admin", "editor", "users:manage")
+	e.child("editor", "posts:update")
+	e.child("posts:update", "posts:read")
+}
+
+// RunManager runs end-to-end Manager scenarios against the backend.
+func RunManager(t *testing.T, newStore Factory) {
+	t.Run("ItemValidation", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		ctx := e.ctx
+		_, err := e.m.CreateItem(ctx, gk.Item{Name: "x", Type: 0})
+		wantErr(t, err, gk.ErrInvalid)
+		_, err = e.m.CreateItem(ctx, gk.Item{Name: " x", Type: gk.RoleType})
+		wantErr(t, err, gk.ErrInvalid)
+		_, err = e.m.CreateItem(ctx, gk.Item{Name: "r", Type: gk.RoleType,
+			Approval: &gk.ApprovalPolicy{Required: 1, ApproverPermission: "a", TTL: time.Hour}})
+		wantErr(t, err, gk.ErrInvalid)
+		_, err = e.m.CreateItem(ctx, gk.Item{Name: "p", Type: gk.PermissionType,
+			Approval: &gk.ApprovalPolicy{Required: 0, ApproverPermission: "a", TTL: time.Hour}})
+		wantErr(t, err, gk.ErrInvalid)
+
+		it, err := e.m.CreateItem(ctx, gk.Item{Name: "editor", Type: gk.RoleType})
+		must(t, err)
+		if !it.CreatedAt.Equal(base) {
+			t.Fatalf("CreatedAt = %v, want clock time %v", it.CreatedAt, base)
+		}
+		_, err = e.m.CreateItem(ctx, gk.Item{Name: "editor", Type: gk.RoleType})
+		wantErr(t, err, gk.ErrExists)
+
+		e.clock.Advance(time.Minute)
+		_, err = e.m.UpdateItem(ctx, gk.Item{Name: "editor", Type: gk.PermissionType})
+		wantErr(t, err, gk.ErrInvalid)
+		up, err := e.m.UpdateItem(ctx, gk.Item{Name: "editor", Type: gk.RoleType, Description: "edits"})
+		must(t, err)
+		if !up.CreatedAt.Equal(base) || !up.UpdatedAt.Equal(ts(1)) || up.Description != "edits" {
+			t.Fatalf("UpdateItem = %+v", up)
+		}
+
+		e.perm("posts:read")
+		wantErr(t, e.m.AddChild(ctx, "posts:read", "editor"), gk.ErrInvalid)
+		wantErr(t, e.m.AddChild(ctx, "editor", "nope"), gk.ErrNotFound)
+	})
+
+	t.Run("AssignValidation", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.role("admin")
+		for _, a := range []gk.Assignment{
+			{Subject: "", Item: "admin"},
+			{Subject: "alice", Item: ""},
+			{Subject: "alice", Item: "admin", Domain: " acme"},
+			{Subject: "alice", Item: "admin", Window: gk.Window{NotBefore: ts(5), NotAfter: ts(5)}},
+		} {
+			_, err := e.m.Assign(e.ctx, a)
+			wantErr(t, err, gk.ErrInvalid)
+		}
+		_, err := e.m.Assign(e.ctx, gk.Assignment{Subject: "alice", Item: "nope"})
+		wantErr(t, err, gk.ErrNotFound)
+		a := e.assign(gk.Assignment{Subject: "alice", Item: "admin"})
+		if len(a.ID) != 32 || !a.CreatedAt.Equal(base) {
+			t.Fatalf("Assign = %+v", a)
+		}
+		fixed := e.assign(gk.Assignment{ID: "import-1", Subject: "bob", Item: "admin"})
+		if fixed.ID != "import-1" {
+			t.Fatalf("supplied ID not kept: %q", fixed.ID)
+		}
+		_, err = e.m.Assign(e.ctx, gk.Assignment{ID: "import-1", Subject: "bob", Item: "admin"})
+		wantErr(t, err, gk.ErrExists)
+	})
+
+	t.Run("CheckValidation", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		_, err := e.m.Check(e.ctx, gk.Request{Subject: "", Item: "posts:read"})
+		wantErr(t, err, gk.ErrInvalid)
+		d, err := e.m.Check(e.ctx, gk.Request{Subject: "alice", Item: "posts:raed"})
+		wantErr(t, err, gk.ErrNotFound)
+		if d.Effect != gk.Deny {
+			t.Fatal("error must come with Deny")
+		}
+	})
+
+	t.Run("Hierarchy", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		asg := e.assign(gk.Assignment{Subject: "alice", Item: "editor"})
+		e.assign(gk.Assignment{Subject: "root", Item: "admin"})
+
+		d := e.expect(gk.Allow, "alice", "posts:read", "")
+		if !reflect.DeepEqual(d.Grant.Path, []string{"editor", "posts:update", "posts:read"}) {
+			t.Fatalf("grant path = %v", d.Grant.Path)
+		}
+		if d.Grant.Holder != "alice" || d.Grant.Assignment == nil || d.Grant.Assignment.ID != asg.ID || d.Grant.Root() != d.Grant {
+			t.Fatalf("grant = %+v", d.Grant)
+		}
+		e.expect(gk.Allow, "alice", "editor", "")
+		e.expect(gk.Deny, "alice", "users:manage", "")
+		e.expect(gk.Deny, "alice", "admin", "")
+		e.expect(gk.Allow, "root", "posts:read", "")
+		e.expect(gk.Allow, "root", "users:manage", "")
+		e.expect(gk.Deny, "mallory", "posts:read", "")
+
+		must(t, e.m.RemoveChild(e.ctx, "editor", "posts:update"))
+		e.expect(gk.Deny, "alice", "posts:read", "")
+		e.expect(gk.Deny, "root", "posts:read", "")
+	})
+
+	t.Run("Domains", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "alice", Item: "admin", Domain: "acme"})
+		e.assign(gk.Assignment{Subject: "ops", Item: "posts:read", Domain: gk.GlobalDomain})
+
+		e.expect(gk.Allow, "alice", "users:manage", "acme")
+		e.expect(gk.Deny, "alice", "users:manage", "globex")
+		e.expect(gk.Deny, "alice", "users:manage", gk.GlobalDomain)
+		e.expect(gk.Allow, "ops", "posts:read", "acme")
+		e.expect(gk.Allow, "ops", "posts:read", "globex")
+		e.expect(gk.Allow, "ops", "posts:read", gk.GlobalDomain)
+	})
+
+	t.Run("TimedAssignments", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "contractor", Item: "editor",
+			Window: gk.Window{NotBefore: ts(10), NotAfter: ts(20)}})
+
+		e.expect(gk.Deny, "contractor", "posts:update", "")
+		e.clock.Set(ts(10))
+		e.expect(gk.Allow, "contractor", "posts:update", "")
+		e.clock.Set(ts(20).Add(-time.Nanosecond))
+		e.expect(gk.Allow, "contractor", "posts:update", "")
+		e.clock.Set(ts(20))
+		e.expect(gk.Deny, "contractor", "posts:update", "")
+	})
+
+	t.Run("PicksValidAmongSeveralAssignments", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor", Window: gk.Window{NotAfter: ts(0)}})
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor", Domain: "other"})
+		live := e.assign(gk.Assignment{Subject: "alice", Item: "editor", Domain: "acme"})
+		d := e.expect(gk.Allow, "alice", "posts:read", "acme")
+		if d.Grant.Assignment.ID != live.ID {
+			t.Fatalf("granted via %s, want %s", d.Grant.Assignment.ID, live.ID)
+		}
+	})
+
+	t.Run("RevokeAndRemoveItem", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		a := e.assign(gk.Assignment{Subject: "alice", Item: "editor"})
+		e.assign(gk.Assignment{Subject: "bob", Item: "admin"})
+		e.expect(gk.Allow, "alice", "posts:read", "")
+		must(t, e.m.Revoke(e.ctx, a.ID))
+		e.expect(gk.Deny, "alice", "posts:read", "")
+		wantErr(t, e.m.Revoke(e.ctx, a.ID), gk.ErrNotFound)
+
+		must(t, e.m.RemoveItem(e.ctx, "editor"))
+		e.expect(gk.Deny, "bob", "posts:read", "")
+		e.expect(gk.Allow, "bob", "users:manage", "")
+	})
+}

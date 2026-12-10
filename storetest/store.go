@@ -18,9 +18,11 @@ import (
 // Factory returns a new, empty store. It should register cleanup with t.
 type Factory func(t *testing.T) gk.Store
 
-// Run executes the full conformance suite.
+// Run executes the full conformance suite: storage contract tests and
+// end-to-end Manager scenarios.
 func Run(t *testing.T, newStore Factory) {
 	t.Run("Store", func(t *testing.T) { RunStore(t, newStore) })
+	t.Run("Manager", func(t *testing.T) { RunManager(t, newStore) })
 }
 
 var base = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
