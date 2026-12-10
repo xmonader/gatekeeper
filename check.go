@@ -141,10 +141,42 @@ func (e *evaluator) parentsOf(name string) ([]string, error) {
 	return ps, nil
 }
 
-// ancestors returns every item that grants target (target included),
-// mapped to the shortest path from that item down to target.
-func (e *evaluator) ancestors(target string) (map[string][]string, error) {
-	paths := map[string][]string{target: {target}}
+func (e *evaluator) ruleContext(holder, item string, a *Assignment) RuleContext {
+	return RuleContext{Actor: e.req.Subject, Holder: holder, Item: item, Domain: e.req.Domain,
+		Params: e.req.Params, Assignment: a, Now: e.now}
+}
+
+func (e *evaluator) passes(ruleName string, rc RuleContext) (bool, error) {
+	if ruleName == "" {
+		return true, nil
+	}
+	fn, err := e.m.rule(ruleName)
+	if err != nil {
+		return false, err
+	}
+	return runRule(e.ctx, ruleName, fn, rc)
+}
+
+// itemPasses evaluates the rule attached to an item, if any, for holder.
+func (e *evaluator) itemPasses(holder, name string) (bool, error) {
+	it, err := e.item(name)
+	if err != nil {
+		return false, err
+	}
+	return e.passes(it.Rule, e.ruleContext(holder, name, nil))
+}
+
+// ancestors returns every item that grants target (target included) to
+// holder, mapped to the shortest path from that item down to target. An
+// item whose rule fails for holder is pruned along with any ancestor
+// reachable only through it.
+func (e *evaluator) ancestors(holder, target string) (map[string][]string, error) {
+	paths := map[string][]string{}
+	if ok, err := e.itemPasses(holder, target); err != nil || !ok {
+		return paths, err
+	}
+	paths[target] = []string{target}
+	pruned := map[string]bool{}
 	queue := []string{target}
 	for len(queue) > 0 {
 		n := queue[0]
@@ -154,7 +186,15 @@ func (e *evaluator) ancestors(target string) (map[string][]string, error) {
 			return nil, err
 		}
 		for _, p := range ps {
-			if _, seen := paths[p]; seen {
+			if _, seen := paths[p]; seen || pruned[p] {
+				continue
+			}
+			ok, err := e.itemPasses(holder, p)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				pruned[p] = true
 				continue
 			}
 			paths[p] = append([]string{p}, paths[n]...)
@@ -168,7 +208,7 @@ func (e *evaluator) ancestors(target string) (map[string][]string, error) {
 // domain at evaluation time. delegableOnly restricts it to grants the
 // holder may pass on.
 func (e *evaluator) holds(holder, target string, delegableOnly bool) (*Grant, error) {
-	anc, err := e.ancestors(target)
+	anc, err := e.ancestors(holder, target)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +223,13 @@ func (e *evaluator) holds(holder, target string, delegableOnly bool) (*Grant, er
 			continue
 		}
 		if delegableOnly && !a.Delegable {
+			continue
+		}
+		ok, err := e.passes(a.Rule, e.ruleContext(holder, a.Item, &a))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			continue
 		}
 		return &Grant{Holder: holder, Path: path, Assignment: &a}, nil

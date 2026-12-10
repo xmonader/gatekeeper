@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"sync"
 	"testing"
@@ -259,5 +260,101 @@ func RunManager(t *testing.T, newStore Factory) {
 		must(t, e.m.RemoveItem(e.ctx, "editor"))
 		e.expect(gk.Deny, "bob", "posts:read", "")
 		e.expect(gk.Allow, "bob", "users:manage", "")
+	})
+
+	t.Run("Rules", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		var seen []gk.RuleContext
+		must(t, e.m.RegisterRule("is-author", func(_ context.Context, rc gk.RuleContext) (bool, error) {
+			seen = append(seen, rc)
+			return rc.Params["author"] == rc.Actor, nil
+		}))
+		wantErr(t, e.m.RegisterRule("is-author", func(context.Context, gk.RuleContext) (bool, error) { return true, nil }), gk.ErrExists)
+		wantErr(t, e.m.RegisterRule("nil", nil), gk.ErrInvalid)
+
+		_, err := e.m.CreateItem(e.ctx, gk.Item{Name: "posts:update-own", Type: gk.PermissionType, Rule: "missing"})
+		wantErr(t, err, gk.ErrUnknownRule)
+		_, err = e.m.CreateItem(e.ctx, gk.Item{Name: "posts:update-own", Type: gk.PermissionType, Rule: "is-author"})
+		must(t, err)
+		e.role("author")
+		e.child("author", "posts:update-own")
+		e.child("posts:update-own", "posts:update")
+		e.assign(gk.Assignment{Subject: "alice", Item: "author", Domain: "acme"})
+
+		d := e.decide("alice", "posts:update", "acme", map[string]any{"author": "alice"})
+		if !d.Allowed() || !reflect.DeepEqual(d.Grant.Path, []string{"author", "posts:update-own", "posts:update"}) {
+			t.Fatalf("own post: %+v", d)
+		}
+		last := seen[len(seen)-1]
+		if last.Actor != "alice" || last.Holder != "alice" || last.Item != "posts:update-own" || last.Domain != "acme" || !last.Now.Equal(base) || last.Assignment != nil {
+			t.Fatalf("rule context = %+v", last)
+		}
+		if d := e.decide("alice", "posts:update", "acme", map[string]any{"author": "bob"}); d.Allowed() {
+			t.Fatal("rule must deny someone else's post")
+		}
+		// The rule guards the item it sits on, not the items above it.
+		e.assign(gk.Assignment{Subject: "ed", Item: "editor"})
+		if d := e.decide("ed", "posts:update", "", map[string]any{"author": "bob"}); !d.Allowed() {
+			t.Fatal("editor path does not cross the rule and must allow")
+		}
+	})
+
+	t.Run("AssignmentRule", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		must(t, e.m.RegisterRule("from-office", func(_ context.Context, rc gk.RuleContext) (bool, error) {
+			if rc.Assignment == nil {
+				return false, errors.New("expected assignment context")
+			}
+			return rc.Params["ip"] == "10.0.0.1", nil
+		}))
+		_, err := e.m.Assign(e.ctx, gk.Assignment{Subject: "alice", Item: "editor", Rule: "nope"})
+		wantErr(t, err, gk.ErrUnknownRule)
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor", Rule: "from-office"})
+		if !e.decide("alice", "posts:read", "", map[string]any{"ip": "10.0.0.1"}).Allowed() {
+			t.Fatal("office IP must allow")
+		}
+		if e.decide("alice", "posts:read", "", map[string]any{"ip": "8.8.8.8"}).Allowed() {
+			t.Fatal("other IP must deny")
+		}
+	})
+
+	t.Run("RuleFailuresFailClosed", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.blog()
+		boom := errors.New("db down")
+		must(t, e.m.RegisterRule("errs", func(context.Context, gk.RuleContext) (bool, error) { return false, boom }))
+		must(t, e.m.RegisterRule("panics", func(context.Context, gk.RuleContext) (bool, error) { panic("bug") }))
+		for _, rule := range []string{"errs", "panics"} {
+			name := "guarded-" + rule
+			_, err := e.m.CreateItem(e.ctx, gk.Item{Name: name, Type: gk.PermissionType, Rule: rule})
+			must(t, err)
+			e.child("editor", name)
+		}
+		e.assign(gk.Assignment{Subject: "alice", Item: "editor"})
+		d, err := e.m.Check(e.ctx, gk.Request{Subject: "alice", Item: "guarded-errs"})
+		if !errors.Is(err, boom) || d.Effect != gk.Deny {
+			t.Fatalf("erroring rule: %v %v", d.Effect, err)
+		}
+		d, err = e.m.Check(e.ctx, gk.Request{Subject: "alice", Item: "guarded-panics"})
+		if err == nil || d.Effect != gk.Deny {
+			t.Fatalf("panicking rule: %v %v", d.Effect, err)
+		}
+	})
+
+	t.Run("UnregisteredRuleAtCheckTime", func(t *testing.T) {
+		// Simulates a second process that shares the store but forgot to
+		// register a rule.
+		store := newStore(t)
+		m1 := gk.New(store)
+		must(t, m1.RegisterRule("r", func(context.Context, gk.RuleContext) (bool, error) { return true, nil }))
+		_, err := m1.CreateItem(context.Background(), gk.Item{Name: "p", Type: gk.PermissionType, Rule: "r"})
+		must(t, err)
+		_, err = m1.Assign(context.Background(), gk.Assignment{Subject: "alice", Item: "p"})
+		must(t, err)
+		m2 := gk.New(store)
+		_, err = m2.Check(context.Background(), gk.Request{Subject: "alice", Item: "p"})
+		wantErr(t, err, gk.ErrUnknownRule)
 	})
 }

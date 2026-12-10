@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -14,6 +15,9 @@ import (
 type Manager struct {
 	store Store
 	now   func() time.Time
+
+	rulesMu sync.RWMutex
+	rules   map[string]RuleFunc
 }
 
 // Option configures a Manager.
@@ -30,7 +34,7 @@ func New(store Store, opts ...Option) *Manager {
 	if store == nil {
 		panic("gatekeeper: nil Store")
 	}
-	m := &Manager{store: store, now: time.Now}
+	m := &Manager{store: store, now: time.Now, rules: map[string]RuleFunc{}}
 	for _, o := range opts {
 		o(m)
 	}
@@ -68,7 +72,7 @@ func (m *Manager) validateItem(it Item) error {
 			return err
 		}
 	}
-	return nil
+	return m.requireRule(it.Rule)
 }
 
 // CreateItem adds a role or permission. Timestamps are set by the Manager.
@@ -146,6 +150,9 @@ func (m *Manager) Assign(ctx context.Context, a Assignment) (Assignment, error) 
 	}
 	if !a.Window.Valid() {
 		return Assignment{}, fmt.Errorf("%w: assignment window is empty", ErrInvalid)
+	}
+	if err := m.requireRule(a.Rule); err != nil {
+		return Assignment{}, err
 	}
 	if a.ID == "" {
 		a.ID = newID()
