@@ -7,6 +7,10 @@
 //
 // Use Open to connect with a DSN, or New to wrap a *sql.DB you configured
 // yourself (pool limits, a pgxpool via stdlib.OpenDBFromPool, ...).
+//
+// Limit: PostgreSQL text cannot hold NUL bytes or invalid UTF-8, so names and
+// other strings containing them fail with the driver error (SQLSTATE 22021)
+// where memstore and sqlitestore accept them.
 package pgstore
 
 import (
