@@ -855,6 +855,26 @@ func RunManager(t *testing.T, newStore Factory) {
 			t.Fatalf("deputy and boss1 share root boss1; approvals = %d, want 1", st.Approvals)
 		}
 	})
+
+	t.Run("ProtectedPermissionMustBeLeaf", func(t *testing.T) {
+		e := newEnv(t, newStore)
+		e.wire(gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour})
+		e.perm("wire:send:internal")
+		wantErr(t, e.m.AddChild(e.ctx, "wire:send", "wire:send:internal"), gk.ErrInvalid)
+
+		e.perm("refund")
+		e.child("refund", "wire:send:internal")
+		_, err := e.m.UpdateItem(e.ctx, gk.Item{Name: "refund", Type: gk.PermissionType,
+			Approval: &gk.ApprovalPolicy{Required: 1, ApproverPermission: "wire:approve", TTL: time.Hour}})
+		wantErr(t, err, gk.ErrInvalid)
+
+		// A role above a protected permission is fine: checking the
+		// permission itself still needs approval.
+		e.role("treasury")
+		e.child("treasury", "wire:send")
+		e.assign(gk.Assignment{Subject: "tess", Item: "treasury", Domain: "acme"})
+		e.expect(gk.NeedsApproval, "tess", "wire:send", "acme")
+	})
 }
 
 // wire sets up a protected wire:send permission in domain acme: alice may
