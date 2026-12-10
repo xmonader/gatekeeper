@@ -463,3 +463,26 @@ func TestConcurrentChecksAndWrites(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestCrossProcessRevokeVisibleToLookups(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gk.db")
+	a, b := openProc(t, path), openProc(t, path)
+	perm(t, a.m, "wire")
+	as, err := a.m.Assign(ctx, gk.Assignment{Subject: "alice", Item: "wire"})
+	must(t, err)
+	if !b.allowed(t, "alice", "wire") { // warm B's cache
+		t.Fatal("alice must be allowed before the revoke")
+	}
+	must(t, a.m.Revoke(ctx, as.ID))
+
+	perms, err := b.m.Permissions(ctx, "alice", "", gk.LookupOptions{})
+	must(t, err)
+	if len(perms) != 0 {
+		t.Fatalf("Permissions after revoke in another process = %v, want none", perms)
+	}
+	ok, err := b.m.Filter(ctx, gk.Request{Subject: "alice", Item: "wire"}, []map[string]any{{}})
+	must(t, err)
+	if ok[0] {
+		t.Fatal("Filter still allows alice after another process revoked her grant")
+	}
+}

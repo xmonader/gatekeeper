@@ -64,6 +64,9 @@ func (m *Manager) Subjects(ctx context.Context, item, domain string, opts Lookup
 	if err := validateDomain(domain); err != nil {
 		return nil, err
 	}
+	if err := m.sync(ctx); err != nil {
+		return nil, err
+	}
 	q := newQuery(m)
 	if _, err := q.store.GetItem(ctx, item); err != nil {
 		return nil, err
@@ -130,6 +133,9 @@ func (m *Manager) Permissions(ctx context.Context, subject, domain string, opts 
 	if err := validateDomain(domain); err != nil {
 		return nil, err
 	}
+	if err := m.sync(ctx); err != nil {
+		return nil, err
+	}
 	q := newQuery(m)
 	var roots []string
 	as, err := q.store.AssignmentsBySubject(ctx, subject)
@@ -191,6 +197,9 @@ func (m *Manager) Filter(ctx context.Context, req Request, candidates []map[stri
 	}
 	if req.Params != nil {
 		return nil, fmt.Errorf("%w: Filter takes parameters from candidates, not Request.Params", ErrInvalid)
+	}
+	if err := m.sync(ctx); err != nil {
+		return nil, err
 	}
 	q := newQuery(m)
 	if _, err := q.store.GetItem(ctx, req.Item); err != nil {
