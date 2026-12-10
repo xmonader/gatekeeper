@@ -11,6 +11,7 @@
 - SQLite driver: modernc.org/sqlite v1.59.0 (newest supporting Go 1.25). (2026-12-10)
 - Global domain "" grants apply in every domain. (2026-12-10)
 - SQLite times stored as fixed-width RFC3339 nanosecond TEXT (years 1-9999); int64 nanos overflowed after 2262. (2026-12-10)
+- SQLite schema v1 is frozen as of 76e02a2; any further change needs a new migration entry. (2026-12-10)
 - Known, accepted: AddChild type/leaf checks are outside the store tx (admin-time race); a rule error in any delegation branch fails the whole check closed. (2026-12-10)
 
 ## Architecture Notes
