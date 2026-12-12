@@ -2,6 +2,7 @@
 - Done: core model (items DAG, domains, timed assignments, rules), live delegation, multi-party approval, memstore, sqlitestore, conformance suite (storetest), examples, README.
 - Done: fixed all reproduced review findings (sqlite time overflow, digest collisions, approver chains through requester, protected-permission leaves, delegation memoization, veto race, stale approvals).
 - Done (2026-12-10): audit log, explicit deny, reverse lookups (Subjects/Permissions/Filter), cachestore with cross-process invalidation, pgstore (Postgres). Built by parallel agents, merged, independently reviewed (no critical/high; two fail-closed deny findings fixed in 29fee71).
+- Done (2026-12-11): documentation home, two verified tutorials with runnable programs, application integration guide, backend and operations guide. Independent learner and code reviews passed.
 - Next: WSO2 outbound provisioning (SCIM2) design. Optional: trim sqlite lookup differential test (~40s under -race).
 - Blocked: nothing.
 

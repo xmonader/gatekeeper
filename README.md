@@ -14,7 +14,7 @@ Role-based access control for Go. It covers classic hierarchical RBAC (roles, pe
 go get github.com/xmonader/gatekeeper
 ```
 
-Requires Go 1.25+. The SQLite and PostgreSQL backends are pure Go (no cgo).
+Requires Go 1.25.4+. The SQLite and PostgreSQL backends are pure Go (no cgo).
 
 ## Quick start
 
@@ -40,6 +40,15 @@ if d.Allowed() { ... }
 ```
 
 `example_test.go` has complete, runnable delegation and approval walkthroughs.
+
+## Documentation
+
+Start with the [documentation home](docs/README.md), which links to runnable examples and task-oriented guides:
+
+- [Tutorial: multi-tenant roles, rules and lookups](docs/tutorials/rbac.md)
+- [Tutorial: temporary delegation and two-party approval](docs/tutorials/delegation-approval.md)
+- [Application integration guide](docs/user-guide.md)
+- [Backends and operations](docs/backends-and-operations.md)
 
 ## Decisions
 
