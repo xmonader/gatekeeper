@@ -40,15 +40,22 @@ func (s *Store) CreateItem(ctx context.Context, it gk.Item) error {
 	})
 }
 
-// getItem reads an item. With lock set it takes a row lock that conflicts
-// with the foreign-key locks of concurrent inserts referencing the item,
-// so a following UpdateItem or DeleteItem sees a stable row and stable
-// cascade counts.
-func getItem(ctx context.Context, q querier, name string, lock bool) (gk.Item, error) {
-	query := "SELECT " + itemCols + " FROM items WHERE name = $1"
-	if lock {
-		query += " FOR UPDATE"
-	}
+// rowLock is the locking clause getItem appends to its query.
+type rowLock string
+
+const (
+	noLock rowLock = ""
+	// lockUpdate conflicts with the foreign-key locks of concurrent inserts
+	// referencing the item, so the caller sees a stable row and stable
+	// edges and cascade counts.
+	lockUpdate rowLock = " FOR UPDATE"
+	// lockKeyShare keeps the item from being deleted, and so from being
+	// recreated with another type.
+	lockKeyShare rowLock = " FOR KEY SHARE"
+)
+
+func getItem(ctx context.Context, q querier, name string, lock rowLock) (gk.Item, error) {
+	query := "SELECT " + itemCols + " FROM items WHERE name = $1" + string(lock)
 	return one(ctx, q, scanItem, fmt.Sprintf("item %q", name), query, name)
 }
 
@@ -58,8 +65,15 @@ func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
 		return err
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		before, err := getItem(ctx, tx, it.Name, true)
+		before, err := getItem(ctx, tx, it.Name, lockUpdate)
 		if err != nil {
+			return err
+		}
+		var hasChildren bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM item_children WHERE parent = $1)", it.Name).Scan(&hasChildren); err != nil {
+			return mapErr(err)
+		}
+		if err := gk.ValidateItemUpdate(before, it, hasChildren); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx,
@@ -73,12 +87,12 @@ func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
 }
 
 func (s *Store) GetItem(ctx context.Context, name string) (gk.Item, error) {
-	return getItem(ctx, s.db, name, false)
+	return getItem(ctx, s.db, name, noLock)
 }
 
 func (s *Store) DeleteItem(ctx context.Context, name string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		it, err := getItem(ctx, tx, name, true)
+		it, err := getItem(ctx, tx, name, lockUpdate)
 		if err != nil {
 			return err
 		}
@@ -129,15 +143,22 @@ func (s *Store) AddChild(ctx context.Context, parent, child string) error {
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", lockAddChild); err != nil {
 			return fmt.Errorf("pgstore: add child lock: %w", mapErr(err))
 		}
-		for _, n := range []string{parent, child} {
-			var present int
-			if err := tx.QueryRowContext(ctx, "SELECT 1 FROM items WHERE name = $1", n).Scan(&present); err != nil {
-				return notFoundOr(err, fmt.Sprintf("item %q", n))
-			}
+		// Locking parent serialises this with UpdateItem, which locks the
+		// same row before it looks for children.
+		p, err := getItem(ctx, tx, parent, lockUpdate)
+		if err != nil {
+			return err
+		}
+		c, err := getItem(ctx, tx, child, lockKeyShare)
+		if err != nil {
+			return err
+		}
+		if err := gk.ValidateEdge(p, c); err != nil {
+			return err
 		}
 		// parent reachable from child (or equal) means the edge closes a loop.
 		var cyc bool
-		err := tx.QueryRowContext(ctx, `
+		err = tx.QueryRowContext(ctx, `
 			WITH RECURSIVE down(n) AS (
 				SELECT $1::text COLLATE "C"
 				UNION

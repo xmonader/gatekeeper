@@ -116,6 +116,9 @@ func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
 	if !ok {
 		return fmt.Errorf("item %q: %w", it.Name, gk.ErrNotFound)
 	}
+	if err := gk.ValidateItemUpdate(before, it, len(s.children[it.Name]) > 0); err != nil {
+		return err
+	}
 	e, err := gk.NewAuditEntry(ctx, gk.AuditItemUpdate, "", it.Name, "", gk.ItemUpdateDetail{Before: before, After: it})
 	if err != nil {
 		return err
@@ -230,6 +233,9 @@ func (s *Store) AddChild(ctx context.Context, parent, child string) error {
 		if _, ok := s.items[n]; !ok {
 			return fmt.Errorf("item %q: %w", n, gk.ErrNotFound)
 		}
+	}
+	if err := gk.ValidateEdge(s.items[parent], s.items[child]); err != nil {
+		return err
 	}
 	if _, ok := s.children[parent][child]; ok {
 		return fmt.Errorf("edge %q -> %q: %w", parent, child, gk.ErrExists)

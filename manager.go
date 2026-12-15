@@ -137,18 +137,6 @@ func (m *Manager) UpdateItem(ctx context.Context, it Item) (Item, error) {
 	if err != nil {
 		return Item{}, err
 	}
-	if cur.Type != it.Type {
-		return Item{}, fmt.Errorf("%w: cannot change %q from %s to %s", ErrInvalid, it.Name, cur.Type, it.Type)
-	}
-	if it.Approval != nil && cur.Approval == nil {
-		kids, err := m.store.Children(ctx, it.Name)
-		if err != nil {
-			return Item{}, err
-		}
-		if len(kids) > 0 {
-			return Item{}, fmt.Errorf("%w: %q has children; an approval-protected permission must be a leaf", ErrInvalid, it.Name)
-		}
-	}
 	it.CreatedAt, it.UpdatedAt = cur.CreatedAt, m.clock()
 	if err := m.store.UpdateItem(m.auditCtx(ctx), it); err != nil {
 		return Item{}, err
@@ -164,29 +152,8 @@ func (m *Manager) RemoveItem(ctx context.Context, name string) error {
 // AddChild makes parent grant everything child grants. A permission may
 // contain permissions but not roles, and an approval-protected permission
 // may contain nothing: otherwise holding it would grant its children
-// without approval.
-//
-// These type checks run before the store's atomic insert, so a concurrent
-// UpdateItem adding an approval policy to parent can race with it.
-// Serialize hierarchy administration if that matters to you.
+// without approval. The store enforces this atomically with the insert.
 func (m *Manager) AddChild(ctx context.Context, parent, child string) error {
-	if err := m.sync(ctx); err != nil {
-		return err
-	}
-	p, err := m.store.GetItem(ctx, parent)
-	if err != nil {
-		return err
-	}
-	c, err := m.store.GetItem(ctx, child)
-	if err != nil {
-		return err
-	}
-	if p.Type == PermissionType && c.Type == RoleType {
-		return fmt.Errorf("%w: permission %q cannot contain role %q", ErrInvalid, parent, child)
-	}
-	if p.Approval != nil {
-		return fmt.Errorf("%w: %q requires approval and must stay a leaf", ErrInvalid, parent)
-	}
 	return m.store.AddChild(m.auditCtx(ctx), parent, child)
 }
 

@@ -18,10 +18,11 @@
 - Audit Seq doubles as the cache revision; it must follow commit order (pgstore uses a single-row counter, not a SEQUENCE). (2026-12-10)
 - Deny beats allow, covers all descendants ignoring item rules, applies to every holder in a delegation chain; deny rule errors fail closed; structural evaluation (Delegate, conditional lookups) skips rule-carrying denies. (2026-12-10)
 - Lookups confirm every candidate through decide, so they can never disagree with Check. (2026-12-10)
-- Known, accepted: AddChild type/leaf checks are outside the store tx (admin-time race); a rule error in any delegation branch fails the whole check closed. (2026-12-10)
+- Stores enforce ValidateEdge/ValidateItemUpdate inside the write transaction, so a protected permission can never gain children. pgstore locks parent and child rows and sets read committed. (2026-12-15)
+- Known, accepted: a rule error in any delegation branch fails the whole check closed. (2026-12-10)
 
 ## Architecture Notes
-- Root package: Manager (validation + evaluation), Store interface. Stores enforce integrity only (existence, uniqueness, acyclicity, cascades).
+- Root package: Manager (validation + evaluation), Store interface. Stores enforce integrity (existence, uniqueness, acyclicity, cascades) and the hierarchy rules in hierarchy.go.
 - Check path: BFS ancestors of target per holder (item rules prune), then assignments, then delegations (recursive, visiting-set cycle guard, depth limit).
 - storetest.Run runs store contract + all Manager scenarios against any backend.
 - cachestore: Manager calls Syncer.Sync once per decision/lookup entry point; MaxStaleness bounds cross-process revocation delay (0 = next decision).

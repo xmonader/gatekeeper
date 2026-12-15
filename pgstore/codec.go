@@ -121,15 +121,6 @@ func one[T any](ctx context.Context, q querier, scan func(scanner) (T, error), w
 	return v, mapErr(err)
 }
 
-// notFoundOr turns sql.ErrNoRows into ErrNotFound described by what and
-// translates driver errors otherwise.
-func notFoundOr(err error, what string) error {
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%s: %w", what, gk.ErrNotFound)
-	}
-	return mapErr(err)
-}
-
 func requireAffected(res sql.Result, err error, what string) error {
 	if err != nil {
 		return mapErr(err)

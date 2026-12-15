@@ -294,6 +294,13 @@ func (s *Store) UpdateItem(ctx context.Context, it gk.Item) error {
 		if err != nil {
 			return err
 		}
+		var hasChildren bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM item_children WHERE parent = ?)", it.Name).Scan(&hasChildren); err != nil {
+			return mapErr(err)
+		}
+		if err := gk.ValidateItemUpdate(before, it, hasChildren); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx,
 			"UPDATE items SET type = ?, description = ?, rule = ?, approval = ?, created_at = ?, updated_at = ? WHERE name = ?",
 			it.Type, it.Description, it.Rule, pol, encTime(it.CreatedAt), encTime(it.UpdatedAt), it.Name)
@@ -352,19 +359,20 @@ func scanString(r scanner) (string, error) {
 
 func (s *Store) AddChild(ctx context.Context, parent, child string) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		for _, n := range []string{parent, child} {
-			var one int
-			err := tx.QueryRowContext(ctx, "SELECT 1 FROM items WHERE name = ?", n).Scan(&one)
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("item %q: %w", n, gk.ErrNotFound)
-			}
-			if err != nil {
-				return mapErr(err)
-			}
+		p, err := getItem(ctx, tx, parent)
+		if err != nil {
+			return err
+		}
+		c, err := getItem(ctx, tx, child)
+		if err != nil {
+			return err
+		}
+		if err := gk.ValidateEdge(p, c); err != nil {
+			return err
 		}
 		// parent reachable from child (or equal) means the edge closes a loop.
 		var cyc int
-		err := tx.QueryRowContext(ctx, `
+		err = tx.QueryRowContext(ctx, `
 			WITH RECURSIVE down(n) AS (
 				SELECT ?
 				UNION

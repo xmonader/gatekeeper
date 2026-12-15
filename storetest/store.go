@@ -171,6 +171,84 @@ func RunStore(t *testing.T, newStore Factory) {
 		}
 	})
 
+	policy := &gk.ApprovalPolicy{Required: 1, ApproverPermission: "approve", TTL: time.Hour}
+
+	// The store itself must refuse these: a check made by the caller before
+	// the mutation can be overtaken by a concurrent writer.
+	t.Run("ProtectedItemStaysLeaf", func(t *testing.T) {
+		s := newStore(t)
+		mkItem(t, s, "parent", gk.PermissionType)
+		mkItem(t, s, "child", gk.PermissionType)
+		protected := gk.Item{Name: "parent", Type: gk.PermissionType, Approval: policy, CreatedAt: base, UpdatedAt: base}
+
+		must(t, s.AddChild(ctx, "parent", "child"))
+		before, err := s.LatestAuditSeq(ctx)
+		must(t, err)
+		wantErr(t, s.UpdateItem(ctx, protected), gk.ErrInvalid)
+		got, err := s.GetItem(ctx, "parent")
+		must(t, err)
+		if got.Approval != nil {
+			t.Fatal("rejected UpdateItem still stored the approval policy")
+		}
+
+		must(t, s.RemoveChild(ctx, "parent", "child"))
+		must(t, s.UpdateItem(ctx, protected))
+		wantErr(t, s.AddChild(ctx, "parent", "child"), gk.ErrInvalid)
+		kids, err := s.Children(ctx, "parent")
+		must(t, err)
+		if len(kids) != 0 {
+			t.Fatalf("rejected AddChild still stored the edge: %v", kids)
+		}
+		after, err := s.LatestAuditSeq(ctx)
+		must(t, err)
+		if after != before+2 {
+			t.Fatalf("audit seq went from %d to %d, want exactly the two successful mutations", before, after)
+		}
+	})
+
+	t.Run("PermissionCannotContainRole", func(t *testing.T) {
+		s := newStore(t)
+		mkItem(t, s, "perm", gk.PermissionType)
+		mkItem(t, s, "role", gk.RoleType)
+		wantErr(t, s.AddChild(ctx, "perm", "role"), gk.ErrInvalid)
+	})
+
+	t.Run("ConcurrentProtectAndAddChild", func(t *testing.T) {
+		s := newStore(t)
+		for i := range 50 {
+			parent, child := fmt.Sprintf("parent%d", i), fmt.Sprintf("child%d", i)
+			mkItem(t, s, parent, gk.PermissionType)
+			mkItem(t, s, child, gk.PermissionType)
+			start := make(chan struct{})
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[0] = s.UpdateItem(ctx, gk.Item{Name: parent, Type: gk.PermissionType, Approval: policy, CreatedAt: base, UpdatedAt: base})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				errs[1] = s.AddChild(ctx, parent, child)
+			}()
+			close(start)
+			wg.Wait()
+			won := 0
+			for _, err := range errs {
+				if err == nil {
+					won++
+				} else if !errors.Is(err, gk.ErrInvalid) {
+					t.Fatalf("round %d: unexpected error: %v", i, err)
+				}
+			}
+			if won != 1 {
+				t.Fatalf("round %d: %d of the two writes succeeded, want exactly 1 (errs %v)", i, won, errs)
+			}
+		}
+	})
+
 	t.Run("Assignments", func(t *testing.T) {
 		s := newStore(t)
 		mkItem(t, s, "admin", gk.RoleType)

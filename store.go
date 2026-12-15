@@ -25,11 +25,15 @@ type Syncer interface {
 // through 9999.
 //
 // Stores enforce structural integrity (existence, uniqueness, acyclicity,
-// cascades). Business rules such as item-type compatibility live in Manager.
+// cascades) and the hierarchy rules in ValidateEdge and ValidateItemUpdate,
+// which must hold atomically with the write. Other validation lives in
+// Manager.
 type Store interface {
 	// CreateItem fails with ErrExists if the name is taken.
 	CreateItem(ctx context.Context, it Item) error
-	// UpdateItem replaces the stored item; ErrNotFound if missing.
+	// UpdateItem replaces the stored item; ErrNotFound if missing. It fails
+	// with the error from ValidateItemUpdate, checked atomically with the
+	// write.
 	UpdateItem(ctx context.Context, it Item) error
 	GetItem(ctx context.Context, name string) (Item, error)
 	// DeleteItem removes the item with its hierarchy edges, assignments,
@@ -38,8 +42,9 @@ type Store interface {
 	ListItems(ctx context.Context) ([]Item, error)
 
 	// AddChild fails with ErrNotFound if either item is missing, ErrExists
-	// if the edge exists, ErrCycle if it would create a cycle. The cycle
-	// check and insert must be atomic.
+	// if the edge exists, ErrCycle if it would create a cycle, or the error
+	// from ValidateEdge. The checks and insert must be atomic, also with
+	// respect to UpdateItem on parent.
 	AddChild(ctx context.Context, parent, child string) error
 	RemoveChild(ctx context.Context, parent, child string) error
 	Children(ctx context.Context, name string) ([]string, error)

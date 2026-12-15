@@ -132,7 +132,10 @@ func (s *Store) migrate(ctx context.Context) error {
 // held until commit, so doing it last keeps the lock window short and means
 // a transaction never waits on anything while holding it.
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Set read committed explicitly: under a stricter database default, a
+	// check made after waiting for a lock would miss what its holder wrote
+	// and the write would fail with a needless ErrConflict.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return fmt.Errorf("pgstore: begin: %w", mapErr(err))
 	}
