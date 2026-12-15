@@ -32,7 +32,11 @@ jobs:
             exit 1
           fi
 
+      # This staticcheck release needs a newer Go to compile than go.mod asks
+      # for. Only the tool is built with it; setup-go pins the other steps.
       - name: Install staticcheck
+        env:
+          GOTOOLCHAIN: auto
         run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
 
       - name: Build
