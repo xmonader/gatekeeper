@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gatekeeper: access control for Go</title>
+<meta name="description" content="A Go library for role-based access control with tenants, timed access, live delegation, multi-party approval and an audit log. Runs on memory, SQLite or PostgreSQL.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%232546d8' d='M2 2h3v12H2zM11 2h3v12h-3zM5 7h6v2H5z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="home">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="index.html">gatekeeper</a>
+  <nav aria-label="Main">
+    <a href="docs/index.html">Docs</a>
+    <a href="docs/tutorials/rbac.html">Tutorial</a>
+    <a href="https://github.com/xmonader/gatekeeper">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="hero-copy">
+      <h1>Access control for Go, down to who delegated what</h1>
+      <p class="lead">Roles and permissions per tenant, with time limits, delegation that follows the delegator, and approvals tied to one exact action. Each allow names the grant behind it.</p>
+      <pre class="install"><code>go get github.com/xmonader/gatekeeper</code></pre>
+      <p class="actions"><a class="button" href="docs/tutorials/rbac.html">Build your first policy</a> <a href="docs/reference.html">Read the reference</a></p>
+    </div>
+
+    <div class="demo">
+      <div class="demo-bar">
+        <span id="demo-title">Delegation in domain <code>acme</code></span>
+        <label class="switch"><input type="checkbox" id="revoke"> Revoke Alice&rsquo;s role</label>
+      </div>
+      <ol class="chain" aria-labelledby="demo-title">
+        <li class="source">
+          <strong>alice</strong>
+          <span class="when-live">holds <code>editor</code>, delegable, for 30 days</span>
+          <span class="when-revoked"><code>editor</code> assignment revoked</span>
+        </li>
+        <li>
+          <strong>consultant</strong>
+          <span>was delegated <code>posts:read</code> for 7 days</span>
+        </li>
+      </ol>
+      <div class="verdict" aria-live="polite">
+        <code>Check(consultant, posts:read)</code>
+        <span class="when-live"><b class="allow">allow</b> root grant held by alice</span>
+        <span class="when-revoked"><b class="deny">deny</b> nothing left to delegate from</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="split">
+    <div>
+      <h2>Ask before the action runs</h2>
+      <p>Your application names the subject, the permission and the tenant. <code>Check</code> returns <code>allow</code>, <code>deny</code> or <code>needs-approval</code>.</p>
+      <p>Every error comes with a deny, so a failed database read or a rule that panics cannot let someone through.</p>
+    </div>
+<pre><code>d, err := m.Check(ctx, gatekeeper.Request{
+    Subject: "alice",
+    Item:    "posts:update",
+    Domain:  "acme",
+})
+if err != nil {
+    return err
+}
+if !d.Allowed() {
+    return errForbidden
+}
+// d.Grant.Path is [editor posts:update]</code></pre>
+  </section>
+
+  <section class="split">
+    <div>
+      <h2>Two people sign off on one transfer</h2>
+      <p>A permission can require several approvers. Their approval covers one set of parameters, works once and expires. Changing the amount by 1 invalidates it.</p>
+      <p>The requester cannot approve their own request, and an approver plus their delegates count as one vote.</p>
+      <p><a href="docs/tutorials/delegation-approval.html">Work through the approval tutorial</a></p>
+    </div>
+<pre><code><span class="prompt">$ go run ./docs/code/delegation-approval</span>
+consultant posts:read: <b class="allow">allow</b> (root grant held by alice)
+consultant posts:update: <b class="deny">deny</b>
+consultant posts:read: <b class="deny">deny</b>
+wire check: <b class="pending">needs-approval</b>
+one vote: gatekeeper: not enough valid approvals
+changed amount: gatekeeper: request does not match approval
+two votes: <b class="allow">allow</b>
+replay: gatekeeper: approval request is not pending</code></pre>
+  </section>
+
+  <section>
+    <h2>What the policy can express</h2>
+    <dl class="features">
+      <div><dt>Tenants</dt><dd>A grant belongs to a domain. An admin of <code>acme</code> has no access to <code>globex</code>.</dd></div>
+      <div><dt>Time windows</dt><dd>Assignments and delegations start and end at set times, evaluated at each check. No cleanup job is needed.</dd></div>
+      <div><dt>Business rules</dt><dd>Go functions decide cases like &ldquo;authors edit their own posts&rdquo; from request parameters.</dd></div>
+      <div><dt>Explicit denies</dt><dd>Suspend a person, or take one permission out of a broad role. A deny beats every allow.</dd></div>
+      <div><dt>Reverse lookups</dt><dd>List who can use a permission, or what a person holds, using the same evaluation as a check.</dd></div>
+      <div><dt>Audit log</dt><dd>Each policy change is recorded in the transaction that makes it, with who made it and when.</dd></div>
+    </dl>
+  </section>
+
+  <section>
+    <h2>Pick a store</h2>
+    <div class="table-scroll">
+    <table>
+      <thead><tr><th scope="col">Package</th><th scope="col">Fits</th><th scope="col">Keep in mind</th></tr></thead>
+      <tbody>
+        <tr><td><code>memstore</code></td><td>Tests and single-process services</td><td>Data is gone after a restart</td></tr>
+        <tr><td><code>sqlitestore</code></td><td>One host or an embedded service</td><td>Not for several hosts</td></tr>
+        <tr><td><code>pgstore</code></td><td>Several processes or hosts</td><td>Needs a PostgreSQL server</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p>All three pass the same conformance suite, and the drivers need no cgo. <code>cachestore</code> adds a read cache to any of them. <a href="docs/backends-and-operations.html">Compare backends and cache settings</a>.</p>
+  </section>
+
+  <section>
+    <h2>Before you adopt it</h2>
+    <p>Gatekeeper decides; your application authenticates users and enforces the answer. It has no per-object relationship tuples, so it is not a Zanzibar-style system. There is no tagged release yet, and the API may change before one. It needs Go 1.25.4 or newer.</p>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <a href="https://github.com/xmonader/gatekeeper/blob/main/LICENSE">Apache-2.0 license</a>
+  <a href="https://github.com/xmonader/gatekeeper/blob/main/SECURITY.md">Report a vulnerability</a>
+</footer>
+</body>
+</html>

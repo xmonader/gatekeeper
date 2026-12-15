@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} | {{.SiteName}}</title>
+<meta name="description" content="{{.Description}}">
+<link rel="stylesheet" href="{{.Root}}style.css">
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to content</a>
+<header class="site-header">
+<a class="brand" href="{{.Root}}index.html">{{.SiteName}}</a>
+<nav class="site-nav" aria-label="Site">
+<ul>
+<li><a href="{{.Root}}index.html">Home</a></li>
+<li><a href="{{.Root}}docs/index.html">Docs</a></li>
+<li><a href="{{.RepoURL}}">GitHub</a></li>
+</ul>
+</nav>
+</header>
+<div class="doc-layout">
+<nav class="doc-nav" aria-label="Documentation">
+<ul>
+{{range .Nav}}<li><a href="{{.Href}}"{{if .Current}} aria-current="page"{{end}}>{{.Label}}</a></li>
+{{end}}</ul>
+</nav>
+<main class="doc-content" id="content">
+<article>
+{{.Content}}
+</article>
+</main>
+{{if .TOC}}<nav class="doc-toc" aria-label="On this page">
+<p class="doc-toc-title">On this page</p>
+<ul>
+{{range .TOC}}<li><a href="#{{.ID}}">{{.Text}}</a></li>
+{{end}}</ul>
+</nav>
+{{end}}</div>
+</body>
+</html>

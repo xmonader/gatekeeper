@@ -1,4 +1,4 @@
-.PHONY: build test lint clean
+.PHONY: build test lint site clean
 
 build:
 	go build ./...
@@ -10,6 +10,9 @@ test:
 lint:
 	go vet ./...
 	staticcheck ./...
+
+site:
+	cd site && go test ./... && go run . -root .. -out ../_site
 
 clean:
 	go clean -testcache

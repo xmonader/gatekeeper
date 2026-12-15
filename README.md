@@ -8,6 +8,8 @@ Role-based access control for Go. It covers classic hierarchical RBAC (roles, pe
 - Multi-party approval: mark a permission as needing N approvers. Approvals are bound to one exact action (by a parameter digest), single-use, time-limited, re-validated when used, and counted once per root grantor, so a boss and their delegate count as one vote.
 - Explainable decisions: every allow comes with the grant chain that produced it: assignment, item path, and delegation hops.
 
+Website and documentation: https://xmonader.github.io/gatekeeper/
+
 ## Install
 
 ```
@@ -211,9 +213,14 @@ The suite covers both the storage contract and every Manager scenario: hierarchy
 make build   # go build + go vet
 make test    # go test -race (pgstore starts a throwaway PostgreSQL if one is installed, else skips)
 make lint    # go vet + staticcheck
+make site    # build the website into _site/
 ```
 
 ## Roadmap
 
 - WSO2 Identity Server: push users and role assignments out of gatekeeper (gatekeeper stays the source of truth), and optionally import from WSO2. All `List*` store methods exist for full reconciliation.
 - Decision caching, HTTP middleware, broader separation-of-duty constraints.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
