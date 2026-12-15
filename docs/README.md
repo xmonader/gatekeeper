@@ -25,7 +25,7 @@ The programs use `memstore`, so they do not create files or need a database serv
 
 ## The authorization model
 
-Gatekeeper has two kinds of **items**. A role groups permissions, and a permission names an action your application understands. A parent item grants every item below it.
+Gatekeeper has two kinds of items. A role groups permissions, and a permission names an action your application understands. A parent item grants every item below it.
 
 ```text
 subject "alice"
@@ -39,7 +39,7 @@ role "editor"
     +--> permission "posts:update"
 ```
 
-An **assignment** connects a subject to an item in a domain. A **domain** isolates one tenant's grants from another's. The empty domain, `gatekeeper.GlobalDomain`, is special: a grant there applies in every domain.
+An assignment connects a subject to an item in a domain. A domain isolates one tenant's grants from another's. The empty domain, `gatekeeper.GlobalDomain`, is special: a grant there applies in every domain.
 
 A request contains the subject, requested item, domain and optional parameters. Rules use those parameters for facts that are not stored in gatekeeper, such as whether the subject authored a post.
 

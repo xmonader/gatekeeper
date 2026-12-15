@@ -4,7 +4,7 @@ Some access should be narrow and temporary. A consultant may need to read posts 
 
 This tutorial builds both flows. The complete program is [`docs/code/delegation-approval/main.go`](../code/delegation-approval/main.go).
 
-**Before you start:** complete the [publishing tutorial](rbac.md) or make sure you understand items, assignments, domains and `Check`. The program uses a fixed manager clock so its time windows are deterministic.
+Before you start: complete the [publishing tutorial](rbac.md) or make sure you understand items, assignments, domains and `Check`. The program uses a fixed manager clock so its time windows are deterministic.
 
 ## Delegate one permission
 
@@ -189,7 +189,7 @@ and collect votes for that request's digest.
 
 ## Match expected errors with errors.Is
 
-The tutorial verifies expected failures instead of ignoring them:
+The program asserts each expected failure with a small helper:
 
 ```go
 func expectError(label string, err, target error) {
@@ -224,11 +224,11 @@ Gatekeeper and an external business database do not share a transaction unless y
 
 ## Common mistakes
 
-- **Treating `NeedsApproval` as allow.** Only `Decision.Allowed()` authorizes an ordinary check.
-- **Delegating the parent when only one child is needed.** Delegating `editor` would expose both read and update. Delegate the narrowest item that meets the need.
-- **Assuming source revocation deletes delegation rows.** It disables them live. Revoke the delegation explicitly if later source grants must not reactivate it.
-- **Rebuilding request parameters differently.** Approval matching includes the parameter digest. Preserve the original values and types.
-- **Using an approval for repeated actions.** Create and approve a new request for each action.
+- Treating `NeedsApproval` as allow. Only `Decision.Allowed()` authorizes an ordinary check.
+- Delegating the parent when only one child is needed. Delegating `editor` would expose both read and update. Delegate the narrowest item that meets the need.
+- Assuming source revocation deletes delegation rows. It disables them live. Revoke the delegation explicitly if later source grants must not reactivate it.
+- Rebuilding request parameters differently. Approval matching includes the parameter digest. Preserve the original values and types.
+- Using an approval for repeated actions. Create and approve a new request for each action.
 
 ## Try it
 

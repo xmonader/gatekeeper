@@ -4,7 +4,7 @@ You have editors who can update any post and authors who can update only their o
 
 By the end of this tutorial you will have a program that models those rules, checks concrete requests and lists conditional access for an admin screen.
 
-**Before you start:** you need Go 1.25.4 or newer and basic familiarity with Go functions and structs. The complete program is [`docs/code/rbac/main.go`](../code/rbac/main.go). It uses an in-memory store, so no database setup is needed.
+Before you start: you need Go 1.25.4 or newer and basic familiarity with Go functions and structs. The complete program is [`docs/code/rbac/main.go`](../code/rbac/main.go). It uses an in-memory store, so no database setup is needed.
 
 ## Run the complete program
 
@@ -18,7 +18,7 @@ The sections below explain the program's policy, requests and output. You can ed
 
 ## Define roles, permissions and their relationships
 
-An **item** is either a role or a permission. A permission identifies an action in your application. A role is a reusable group of permissions. Adding a permission as a child of a role means that holding the role also holds that permission.
+An item is either a role or a permission. A permission identifies an action in your application. A role is a reusable group of permissions. Adding a permission as a child of a role means that holding the role also holds that permission.
 
 This part of `main.go` creates two roles and three permissions, then connects them:
 
@@ -196,14 +196,9 @@ bob posts:update-own in acme: deny
 lookup bob: allow, conditional=true
 ```
 
-The two `posts:update-own` lines differ only because the input parameters
-differ. The grant path alone does not prove that a rule passed for a different
-request; each `Check` evaluates the rule again.
+The two `posts:update-own` lines have the same grant path and differ only in the `author` parameter. Each `Check` evaluates the rule again, so the path alone does not show that the rule passed.
 
-Trace the four calls in order: Alice receives the first allow through her
-role, Bob receives no unrestricted update grant, Bob's ownership comparison
-passes for his own post, and that same comparison fails for Alice's post. The
-last line comes from the lookup in the next section, not from a fifth check.
+The last line comes from the lookup in the next section, not from a fifth check.
 
 ## List conditional access for an admin screen
 
@@ -237,11 +232,11 @@ Without `IncludeConditional`, this lookup returns no entries. With `author = "bo
 
 ## Common mistakes
 
-- **Checking a role when you mean an action.** Ask for the permission your application is about to exercise, such as `posts:update`, not for a broad role such as `editor`.
-- **Omitting the domain.** The empty string is the global domain, not an alias for the current tenant. Put the tenant ID in every non-global assignment and request.
-- **Ignoring an error because a decision was returned.** The decision on error is deny for fail-closed handling, not a successful authorization result.
-- **Using lookup results to change data.** Lookups are for screens and candidate filtering. Run `Check` for the concrete action.
-- **Registering a rule in only one process.** Another process sharing the store fails closed when it reaches that rule.
+- Checking a role when you mean an action. Ask for the permission your application is about to exercise, such as `posts:update`, not for a broad role such as `editor`.
+- Omitting the domain. The empty string is the global domain, not an alias for the current tenant. Put the tenant ID in every non-global assignment and request.
+- Ignoring an error because a decision was returned. The decision on error is deny for fail-closed handling, not a successful authorization result.
+- Using lookup results to change data. Lookups are for screens and candidate filtering. Run `Check` for the concrete action.
+- Registering a rule in only one process. Another process sharing the store fails closed when it reaches that rule.
 
 ## Try it
 

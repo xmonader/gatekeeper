@@ -2,11 +2,11 @@
 
 Role-based access control for Go. It covers classic hierarchical RBAC (roles, permissions, business rules, the Yii model) and adds:
 
-- **Domains (tenants):** a grant belongs to a domain. Admin of `acme` is not admin of `globex`. Grants in the global domain (`""`) apply everywhere.
-- **Timed access:** every assignment and delegation can have a `[NotBefore, NotAfter)` window. Expiry is evaluated at check time, so no cleanup job is needed.
-- **Live delegation:** pass a role or permission you hold to someone else, such as a consultant. The delegate's access is the live intersection of what you delegated and what you still hold. When you lose access, everyone below you loses it at the same instant. Re-delegation is opt-in, and a depth limit bounds chain length.
-- **Multi-party approval:** mark a permission as needing N approvers. Approvals are bound to one exact action (by a parameter digest), single-use, time-limited, re-validated when used, and counted once per root grantor, so a boss and their delegate count as one vote.
-- **Explainable decisions:** every allow comes with the grant chain that produced it: assignment, item path, and delegation hops.
+- Domains (tenants): a grant belongs to a domain. Admin of `acme` is not admin of `globex`. Grants in the global domain (`""`) apply everywhere.
+- Timed access: every assignment and delegation can have a `[NotBefore, NotAfter)` window. Expiry is evaluated at check time, so no cleanup job is needed.
+- Live delegation: pass a role or permission you hold to someone else, such as a consultant. The delegate's access is the live intersection of what you delegated and what you still hold. When you lose access, everyone below you loses it at the same instant. Re-delegation is opt-in, and a depth limit bounds chain length.
+- Multi-party approval: mark a permission as needing N approvers. Approvals are bound to one exact action (by a parameter digest), single-use, time-limited, re-validated when used, and counted once per root grantor, so a boss and their delegate count as one vote.
+- Explainable decisions: every allow comes with the grant chain that produced it: assignment, item path, and delegation hops.
 
 ## Install
 
@@ -123,11 +123,11 @@ d, err := m.ConsumeApproval(ctx, r.ID, req)      // Allow once; replay fails
 
 Guarantees:
 
-- **Bound to the action:** `req` must match the request's subject, permission, domain and parameter digest. A request approved for a $50k transfer cannot be reused for a different one.
-- **Single use:** consuming is an atomic state transition, so concurrent consumers cannot both succeed.
-- **Live re-validation:** when the request is consumed, the requester must still hold the permission, and each approver must still be eligible. Votes from approvers who lost the right stop counting.
-- **No self-approval:** the requester's vote never counts, and neither does a vote from someone whose approver right was delegated by the requester.
-- **One vote per root grantor:** votes from a delegator and their delegates count once.
+- Bound to the action: `req` must match the request's subject, permission, domain and parameter digest. A request approved for a $50k transfer cannot be reused for a different one.
+- Single use: consuming is an atomic state transition, so concurrent consumers cannot both succeed.
+- Live re-validation: when the request is consumed, the requester must still hold the permission, and each approver must still be eligible. Votes from approvers who lost the right stop counting.
+- No self-approval: the requester's vote never counts, and neither does a vote from someone whose approver right was delegated by the requester.
+- One vote per root grantor: votes from a delegator and their delegates count once.
 - `GetApproval` returns the votes and the current valid tally for UIs.
 
 Constraints:
